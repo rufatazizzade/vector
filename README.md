@@ -92,9 +92,3 @@ cargo test --workspace
 # Live headless Chrome E2E suite (8 fixtures, requires local Chrome/Chromium)
 cargo test -p vector-daemon --test live_chrome -- --ignored --test-threads=2
 ```
-
-## Design & Planning
-
-- Benchmarks: https://github.com/rufatazizzade/vector-bench
-- Design System & Screens (Figma): https://www.figma.com/design/LJKpQ2WFxwKGO8G87Cg6IR
-- Sprint Milestones & Issues: https://github.com/rufatazizzade/vector/milestones
