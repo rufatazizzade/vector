@@ -50,6 +50,7 @@ pub struct BrowserProcess {
     ws_url: Url,
     executable_path: PathBuf,
     stderr_drain: Option<JoinHandle<()>>,
+    temp_profile_dir: Option<PathBuf>,
 }
 
 impl BrowserProcess {
@@ -66,7 +67,20 @@ impl BrowserProcess {
             None => find_chrome()?,
         };
 
-        let args = config.build_args();
+        let mut args = config.build_args();
+        let temp_profile_dir = if config.user_data_dir.is_none() {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir =
+                std::env::temp_dir().join(format!("vector-chrome-{}-{stamp}", std::process::id()));
+            std::fs::create_dir_all(&dir).map_err(BrowserError::Io)?;
+            let insert_at = args.len().saturating_sub(1);
+            args.insert(insert_at, format!("--user-data-dir={}", dir.display()));
+            Some(dir)
+        } else {
+            None
+        };
         debug!(
             executable = %executable_path.display(),
             args = ?args,
@@ -132,6 +146,7 @@ impl BrowserProcess {
             ws_url,
             executable_path,
             stderr_drain: Some(stderr_drain),
+            temp_profile_dir,
         })
     }
 
@@ -172,6 +187,10 @@ impl BrowserProcess {
             handle.abort();
         }
 
+        if let Some(dir) = self.temp_profile_dir.take() {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
+
         Ok(())
     }
 }
@@ -185,6 +204,9 @@ impl Drop for BrowserProcess {
         }
         if let Some(handle) = self.stderr_drain.take() {
             handle.abort();
+        }
+        if let Some(dir) = self.temp_profile_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
