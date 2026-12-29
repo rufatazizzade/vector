@@ -123,6 +123,7 @@ impl ActionError {
     }
 }
 
+#[allow(clippy::ref_option)]
 fn format_optional_ref(ref_id: &Option<ElementRef>) -> String {
     match ref_id {
         Some(r) => format!(" on {r}"),

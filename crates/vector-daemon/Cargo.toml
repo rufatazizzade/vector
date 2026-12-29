@@ -15,3 +15,9 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+vector-browser.workspace = true
+vector-cdp.workspace = true
+vector-dom.workspace = true
+
+[dev-dependencies]
+vector-fixtures.workspace = true

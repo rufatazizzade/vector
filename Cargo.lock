@@ -1744,6 +1744,10 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "vector-browser",
+ "vector-cdp",
+ "vector-dom",
+ "vector-fixtures",
 ]
 
 [[package]]

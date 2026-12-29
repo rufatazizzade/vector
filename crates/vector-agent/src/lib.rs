@@ -42,7 +42,7 @@ mod tests {
         }
 
         fn call_count(&self) -> usize {
-            self.recorded_messages.lock().map(|m| m.len()).unwrap_or(0)
+            self.recorded_messages.lock().map_or(0, |m| m.len())
         }
     }
 
@@ -81,8 +81,7 @@ mod tests {
         fn executed_names(&self) -> Vec<String> {
             self.executed_calls
                 .lock()
-                .map(|calls| calls.iter().map(|c| c.name.clone()).collect())
-                .unwrap_or_default()
+                .map_or_default(|calls| calls.iter().map(|c| c.name.clone()).collect())
         }
     }
 
