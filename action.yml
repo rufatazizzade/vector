@@ -20,7 +20,7 @@ inputs:
     required: false
     default: "0.25"
   version:
-    description: "Vector release tag to install (e.g. v0.2.0)"
+    description: "Vector release tag to install (e.g. v0.3.0)"
     required: false
     default: "latest"
 
