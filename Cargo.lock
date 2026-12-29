@@ -1711,12 +1711,15 @@ name = "vector-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "vector-action",
+ "vector-agent",
  "vector-browser",
  "vector-compile",
  "vector-daemon",
@@ -1740,6 +1743,7 @@ name = "vector-daemon"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "serde",
  "serde_json",
  "thiserror",

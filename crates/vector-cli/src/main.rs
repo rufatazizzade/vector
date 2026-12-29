@@ -1,12 +1,17 @@
 //! Command-line interface for the Vector AI-native browser runtime.
 
+mod heal;
 mod mcp;
+mod run;
 
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
+use std::sync::Arc;
+use tokio::sync::Mutex;
 use vector_browser::LaunchConfig;
 use vector_daemon::{
-    run_live_server, DaemonClient, DaemonCommand, DaemonResponse, DEFAULT_SOCKET_PATH,
+    run_live_server, DaemonClient, DaemonCommand, DaemonResponse, DaemonState, LiveBrowser,
+    DEFAULT_SOCKET_PATH,
 };
 
 /// Top-level CLI arguments for `vector`.
@@ -69,6 +74,79 @@ enum Commands {
     },
     /// Run the MCP JSON-RPC 2.0 server over stdio.
     Mcp,
+    /// Run an autonomous LLM agent toward a goal and optionally emit a Playwright `.spec.ts`.
+    Run {
+        /// Natural-language goal to achieve.
+        goal: String,
+        /// Optional starting URL.
+        #[arg(long)]
+        url: Option<String>,
+        /// LLM provider (`openai`, `gemini`, or `ollama`).
+        #[arg(long, default_value = "openai")]
+        provider: String,
+        /// Model name.
+        #[arg(long, default_value = "gpt-4o-mini")]
+        model: String,
+        /// Optional custom OpenAI-compatible base URL.
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Optional API key override (defaults to env var).
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Maximum number of agent steps.
+        #[arg(long, default_value_t = 20)]
+        max_steps: usize,
+        /// Run Chrome visibly instead of headless.
+        #[arg(long)]
+        headful: bool,
+        /// Output path for compiled Playwright `.spec.ts`.
+        #[arg(long)]
+        out: Option<String>,
+        /// Output path for recorded JSONL trace.
+        #[arg(long)]
+        trace_out: Option<String>,
+    },
+    /// Propose a healed replacement for a broken Playwright locator against a live page.
+    Heal {
+        /// Page URL to inspect.
+        url: String,
+        /// Source spec file path (for unified diff header).
+        #[arg(long, default_value = "test.spec.ts")]
+        file: String,
+        /// 1-based line number of the broken locator.
+        #[arg(long, default_value_t = 1)]
+        line: usize,
+        /// Broken ARIA role.
+        #[arg(long)]
+        role: Option<String>,
+        /// Broken accessible name or visible text.
+        #[arg(long)]
+        name: Option<String>,
+        /// Broken label text.
+        #[arg(long)]
+        label: Option<String>,
+        /// Broken `data-testid`.
+        #[arg(long)]
+        test_id: Option<String>,
+        /// Broken CSS selector.
+        #[arg(long)]
+        selector: Option<String>,
+        /// Minimum confidence score in `[0.0, 1.0]`.
+        #[arg(long, default_value_t = 0.25)]
+        min_score: f64,
+        /// Run Chrome visibly instead of headless.
+        #[arg(long)]
+        headful: bool,
+    },
+    /// Serve the calm paper-light Vector local Web UI.
+    Ui {
+        /// Bind address for the UI server.
+        #[arg(long, default_value = "127.0.0.1:4173")]
+        addr: String,
+        /// Attach a live headless Chromium browser to the UI.
+        #[arg(long)]
+        live: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -143,6 +221,65 @@ async fn main() -> Result<()> {
         }
         Commands::Mcp => {
             mcp::run_mcp_stdio(&cli.socket).await?;
+        }
+        Commands::Run {
+            goal,
+            url,
+            provider,
+            model,
+            base_url,
+            api_key,
+            max_steps,
+            headful,
+            out,
+            trace_out,
+        } => {
+            run::run_agent(run::RunOptions {
+                goal,
+                start_url: url,
+                provider,
+                model,
+                base_url,
+                api_key,
+                max_steps,
+                headful,
+                out_spec: out,
+                out_trace: trace_out,
+            })
+            .await?;
+        }
+        Commands::Heal {
+            url,
+            file,
+            line,
+            role,
+            name,
+            label,
+            test_id,
+            selector,
+            min_score,
+            headful,
+        } => {
+            heal::run_heal(heal::HealOptions {
+                url,
+                file,
+                line,
+                role,
+                name,
+                label,
+                test_id,
+                selector,
+                min_score,
+                headful,
+            })
+            .await?;
+        }
+        Commands::Ui { addr, live } => {
+            let mut state = DaemonState::new();
+            if live {
+                state.browser = Some(LiveBrowser::launch_headless().await?);
+            }
+            vector_daemon::ui::serve_ui(&addr, Arc::new(Mutex::new(state))).await?;
         }
     }
 

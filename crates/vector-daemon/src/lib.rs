@@ -4,6 +4,7 @@ pub mod client;
 pub mod protocol;
 pub mod runtime;
 pub mod server;
+pub mod ui;
 
 pub use client::DaemonClient;
 pub use protocol::{DaemonCommand, DaemonRequest, DaemonResponse, DEFAULT_SOCKET_PATH};
