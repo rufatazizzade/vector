@@ -9,15 +9,19 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+vector-action.workspace = true
 vector-browser.workspace = true
 vector-cdp.workspace = true
+vector-compile.workspace = true
 vector-dom.workspace = true
+vector-trace.workspace = true
 
 [dev-dependencies]
 vector-fixtures.workspace = true

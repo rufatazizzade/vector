@@ -9,8 +9,15 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify};
 use tracing::{debug, info, warn};
+use vector_browser::LaunchConfig;
+use vector_compile::{compile_trace, CompileOptions};
+use vector_dom::synthesize_locators;
+use vector_trace::{
+    read_trace_jsonl, StepOutcome, TraceHeader, TraceOperation, TraceStep, TraceWriter,
+};
 
 use crate::protocol::{DaemonCommand, DaemonRequest, DaemonResponse};
+use crate::runtime::LiveBrowser;
 
 /// Errors produced by the daemon server or client.
 #[derive(Debug, Error)]
@@ -27,12 +34,16 @@ pub enum DaemonError {
 }
 
 /// In-memory session state held by the daemon process.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct DaemonState {
     /// Currently opened URL, if any.
     pub current_url: Option<String>,
     /// Active trace output path, if recording.
     pub active_trace: Option<String>,
+    /// Append-only trace writer when recording a live session.
+    pub trace_writer: Option<TraceWriter>,
+    /// Next 0-based sequence index for recorded trace steps.
+    pub trace_seq: u64,
     /// Most recently recorded snapshot text, if any.
     pub last_snapshot: Option<String>,
     /// History of executed action descriptions.
@@ -41,6 +52,8 @@ pub struct DaemonState {
     pub request_count: u64,
     /// Whether a graceful shutdown has been requested.
     pub shutdown_requested: bool,
+    /// Optional live Chromium session attached to this daemon.
+    pub browser: Option<LiveBrowser>,
 }
 
 impl DaemonState {
@@ -187,6 +200,256 @@ pub fn handle_request(state: &mut DaemonState, request: DaemonRequest) -> Daemon
     }
 }
 
+/// Process a single [`DaemonRequest`] asynchronously, using the attached [`LiveBrowser`],
+/// [`TraceWriter`], and Playwright `.spec.ts` compiler when available.
+pub async fn handle_request_async(
+    state: &mut DaemonState,
+    request: DaemonRequest,
+) -> DaemonResponse {
+    let has_live = state.browser.is_some();
+    match &request.command {
+        DaemonCommand::Open { url } if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let target_url = url.trim().to_string();
+            if target_url.is_empty() {
+                return DaemonResponse::err(id, "url must not be empty");
+            }
+            let started = std::time::Instant::now();
+            let before = state.current_url.clone().unwrap_or_default();
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser.navigate(&target_url).await {
+                Ok(final_url) => {
+                    state.current_url = Some(final_url.clone());
+                    state.actions.push(format!("open {final_url}"));
+                    record_trace_step(
+                        state,
+                        TraceOperation::Navigate {
+                            url: final_url.clone(),
+                        },
+                        None,
+                        Vec::new(),
+                        &before,
+                        &final_url,
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    );
+                    DaemonResponse::ok(id, json!({ "url": final_url, "status": "opened" }))
+                }
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::Snapshot if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser.snapshot_text().await {
+                Ok(text) => {
+                    let url = browser.last_snapshot().map(|s| s.url.clone());
+                    state.current_url.clone_from(&url);
+                    state.last_snapshot = Some(text.clone());
+                    DaemonResponse::ok(id, json!({ "url": url, "snapshot": text }))
+                }
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::Click { r#ref } if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let ref_str = r#ref.trim().to_string();
+            if ref_str.is_empty() {
+                return DaemonResponse::err(id, "ref must not be empty");
+            }
+            let started = std::time::Instant::now();
+            let before = state.current_url.clone().unwrap_or_default();
+            let locators = state
+                .browser
+                .as_ref()
+                .and_then(LiveBrowser::last_snapshot)
+                .and_then(|s| s.get_node(&vector_dom::ElementRef::new(&ref_str)))
+                .map_or_default(synthesize_locators);
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser.click(&ref_str).await {
+                Ok(()) => {
+                    let after = browser
+                        .current_url()
+                        .await
+                        .unwrap_or_else(|_| before.clone());
+                    state.current_url = Some(after.clone());
+                    state.actions.push(format!("click {ref_str}"));
+                    record_trace_step(
+                        state,
+                        TraceOperation::Click { button: None },
+                        Some(ref_str.clone()),
+                        locators,
+                        &before,
+                        &after,
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    );
+                    DaemonResponse::ok(id, json!({ "clicked": ref_str, "url": after }))
+                }
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::Fill { r#ref, value } if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let ref_str = r#ref.trim().to_string();
+            let val = value.clone();
+            if ref_str.is_empty() {
+                return DaemonResponse::err(id, "ref must not be empty");
+            }
+            let started = std::time::Instant::now();
+            let before = state.current_url.clone().unwrap_or_default();
+            let locators = state
+                .browser
+                .as_ref()
+                .and_then(LiveBrowser::last_snapshot)
+                .and_then(|s| s.get_node(&vector_dom::ElementRef::new(&ref_str)))
+                .map_or_default(synthesize_locators);
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser.fill(&ref_str, &val).await {
+                Ok(()) => {
+                    state.actions.push(format!("fill {ref_str}"));
+                    record_trace_step(
+                        state,
+                        TraceOperation::Fill { value: val.clone() },
+                        Some(ref_str.clone()),
+                        locators,
+                        &before,
+                        &before,
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    );
+                    DaemonResponse::ok(
+                        id,
+                        json!({ "filled": ref_str, "value": val, "url": state.current_url }),
+                    )
+                }
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::Trace { path } => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                return DaemonResponse::err(id, "trace path must not be empty");
+            }
+            let header = TraceHeader::new("vector-session");
+            match TraceWriter::create(trimmed, &header) {
+                Ok(writer) => {
+                    state.trace_writer = Some(writer);
+                    state.trace_seq = 0;
+                    state.active_trace = Some(trimmed.to_string());
+                    state.actions.push(format!("trace {trimmed}"));
+                    DaemonResponse::ok(id, json!({ "trace": trimmed, "recording": true }))
+                }
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::Compile { trace, out } => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            if trace.trim().is_empty() || out.trim().is_empty() {
+                return DaemonResponse::err(id, "trace and output paths must not be empty");
+            }
+            if let Some(writer) = state.trace_writer.as_mut() {
+                let _ = writer.flush();
+            }
+            let doc = match read_trace_jsonl(trace) {
+                Ok(d) => d,
+                Err(err) => return DaemonResponse::err(id, err.to_string()),
+            };
+            let spec = match compile_trace(&doc, &CompileOptions::default()) {
+                Ok(s) => s,
+                Err(err) => return DaemonResponse::err(id, err.to_string()),
+            };
+            if let Err(err) = tokio::fs::write(out, &spec).await {
+                return DaemonResponse::err(id, format!("failed to write spec: {err}"));
+            }
+            DaemonResponse::ok(
+                id,
+                json!({ "trace": trace, "out": out, "steps": doc.steps.len(), "status": "compiled" }),
+            )
+        }
+        DaemonCommand::Replay { trace } => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            if trace.trim().is_empty() {
+                return DaemonResponse::err(id, "trace path must not be empty");
+            }
+            match read_trace_jsonl(trace) {
+                Ok(doc) => DaemonResponse::ok(
+                    id,
+                    json!({ "trace": trace, "steps": doc.steps.len(), "status": "validated" }),
+                ),
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::Shutdown => {
+            state.request_count = state.request_count.saturating_add(1);
+            state.shutdown_requested = true;
+            if let Some(mut writer) = state.trace_writer.take() {
+                let _ = writer.flush();
+            }
+            if let Some(browser) = state.browser.take() {
+                let _ = browser.close().await;
+            }
+            DaemonResponse::ok(request.id, json!({ "shutting_down": true }))
+        }
+        _ => handle_request(state, request),
+    }
+}
+
+fn record_trace_step(
+    state: &mut DaemonState,
+    operation: TraceOperation,
+    target_ref: Option<String>,
+    locators: Vec<vector_dom::PlaywrightLocator>,
+    url_before: &str,
+    url_after: &str,
+    duration_ms: u64,
+) {
+    let Some(writer) = state.trace_writer.as_mut() else {
+        return;
+    };
+    let mut step = TraceStep::new(
+        state.trace_seq,
+        operation,
+        url_before,
+        url_after,
+        StepOutcome::Passed,
+    )
+    .with_locators(locators)
+    .with_duration_ms(duration_ms);
+    if let Some(r) = target_ref {
+        step = step.with_target_ref(r);
+    }
+    if writer.append_step(&step).is_ok() {
+        state.trace_seq = state.trace_seq.saturating_add(1);
+    }
+}
+
+/// Start the Unix-socket listener server loop with a live Chromium [`LiveBrowser`] attached.
+pub async fn run_live_server(
+    socket_path: impl AsRef<Path>,
+    launch_config: LaunchConfig,
+) -> Result<(), DaemonError> {
+    let browser = LiveBrowser::launch(launch_config)
+        .await
+        .map_err(|e| DaemonError::Io(std::io::Error::other(e.to_string())))?;
+    let mut state = DaemonState::new();
+    state.browser = Some(browser);
+    run_server(socket_path, Arc::new(Mutex::new(state))).await
+}
+
 /// Start the Unix-socket listener server loop with a default [`DaemonState`].
 pub async fn run_server_with_default_state(
     socket_path: impl AsRef<Path>,
@@ -274,7 +537,7 @@ async fn handle_connection(
         let (response, should_shutdown) = match DaemonRequest::from_json_line(&line) {
             Ok(req) => {
                 let mut guard = state.lock().await;
-                let resp = handle_request(&mut guard, req);
+                let resp = handle_request_async(&mut guard, req).await;
                 let stop = guard.is_shutdown_requested();
                 (resp, stop)
             }

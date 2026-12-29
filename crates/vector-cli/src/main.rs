@@ -4,8 +4,9 @@ mod mcp;
 
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
+use vector_browser::LaunchConfig;
 use vector_daemon::{
-    run_server_with_default_state, DaemonClient, DaemonCommand, DaemonResponse, DEFAULT_SOCKET_PATH,
+    run_live_server, DaemonClient, DaemonCommand, DaemonResponse, DEFAULT_SOCKET_PATH,
 };
 
 /// Top-level CLI arguments for `vector`.
@@ -72,8 +73,12 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum DaemonAction {
-    /// Start the daemon Unix-socket server.
-    Start,
+    /// Start the daemon Unix-socket server with a live Chromium instance.
+    Start {
+        /// Run Chrome with a visible browser window instead of headless mode.
+        #[arg(long)]
+        headful: bool,
+    },
     /// Request graceful daemon shutdown.
     Stop,
     /// Show daemon status.
@@ -92,8 +97,12 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Daemon { action } => match action {
-            DaemonAction::Start => {
-                run_server_with_default_state(&cli.socket).await?;
+            DaemonAction::Start { headful } => {
+                let config = LaunchConfig {
+                    headless: !headful,
+                    ..LaunchConfig::default()
+                };
+                run_live_server(&cli.socket, config).await?;
             }
             DaemonAction::Stop => {
                 let resp = client.send(DaemonCommand::Shutdown).await?;

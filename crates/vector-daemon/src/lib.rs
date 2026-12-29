@@ -7,7 +7,8 @@ pub mod server;
 
 pub use client::DaemonClient;
 pub use protocol::{DaemonCommand, DaemonRequest, DaemonResponse, DEFAULT_SOCKET_PATH};
-pub use runtime::{LiveBrowser, RuntimeError};
+pub use runtime::{CdpActionBackend, LiveBrowser, RuntimeError};
 pub use server::{
-    handle_request, run_server, run_server_with_default_state, DaemonError, DaemonState,
+    handle_request, handle_request_async, run_live_server, run_server,
+    run_server_with_default_state, DaemonError, DaemonState,
 };

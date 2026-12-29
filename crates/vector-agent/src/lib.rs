@@ -4,6 +4,7 @@
 pub mod error;
 pub mod heal;
 pub mod loop_guard;
+pub mod openai;
 pub mod provider;
 pub mod runner;
 
@@ -12,6 +13,7 @@ pub use heal::{
     format_unified_diff, heal_locator, propose_heals, BrokenLocator, HealPatch, HealProposal,
 };
 pub use loop_guard::LoopGuard;
+pub use openai::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 pub use provider::{
     default_browser_tools, LlmMessage, LlmProvider, LlmResponse, LlmRole, ToolCall, ToolDefinition,
 };

@@ -1,15 +1,21 @@
-//! Live Chromium runtime wired through `vector-browser`, `vector-cdp`, and `vector-dom`.
+//! Live Chromium runtime wired through `vector-browser`, `vector-cdp`, `vector-dom`,
+//! and `vector-action`.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
+use serde::Deserialize;
 use thiserror::Error;
+use tokio::sync::Mutex;
 use tracing::{debug, info};
+use vector_action::{ActionBackend, ActionError, ActionKind, ElementProbe, FailedRequest};
 use vector_browser::{BrowserError, BrowserProcess, LaunchConfig};
 use vector_cdp::domains::{accessibility, dom, page, runtime, target};
 use vector_cdp::{BackendNodeId, CdpClient, CdpError, SessionId, TargetId};
 use vector_dom::{
-    format_snapshot, ElementRef, NodeState, RawNodeInput, SemanticSnapshot, SnapshotBuilder,
-    SnapshotBuilderConfig,
+    format_snapshot, BoundingBox, ElementRef, NodeState, RawNodeInput, SemanticRole,
+    SemanticSnapshot, SnapshotBuilder, SnapshotBuilderConfig,
 };
 
 /// Errors produced by [`LiveBrowser`].
@@ -30,6 +36,34 @@ pub enum RuntimeError {
     /// JavaScript evaluation returned an exception.
     #[error("javascript error: {0}")]
     JavaScript(String),
+}
+
+#[derive(Debug, Deserialize)]
+struct DomMetaPayload {
+    tag: Option<String>,
+    placeholder: Option<String>,
+    label: Option<String>,
+    test_id: Option<String>,
+    href: Option<String>,
+    input_type: Option<String>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    visible: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProbePayload {
+    attached: bool,
+    visible: bool,
+    enabled: bool,
+    hit_target_ok: bool,
+    obscured_by: Option<String>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
 }
 
 /// Live headless/headful Chromium session controlled directly over CDP.
@@ -76,6 +110,11 @@ impl LiveBrowser {
         Self::launch(LaunchConfig::default()).await
     }
 
+    /// Returns the most recently captured [`SemanticSnapshot`], if any.
+    pub fn last_snapshot(&self) -> Option<&SemanticSnapshot> {
+        self.last_snapshot.as_ref()
+    }
+
     /// Navigates the active page to `url` and waits briefly for document readiness.
     pub async fn navigate(&mut self, url: &str) -> Result<String, RuntimeError> {
         debug!(url = %url, "navigating page");
@@ -91,7 +130,6 @@ impl LiveBrowser {
             )));
         }
 
-        // Poll document.readyState until interactive/complete (bounded).
         for _ in 0..50 {
             let state = self
                 .eval_string("document.readyState")
@@ -115,7 +153,8 @@ impl LiveBrowser {
         self.eval_string("document.title").await
     }
 
-    /// Captures a semantic snapshot from Chrome's live accessibility tree.
+    /// Captures a semantic snapshot from Chrome's live accessibility tree, enriched with DOM
+    /// attributes and bounding boxes for interactive elements.
     pub async fn snapshot(&mut self) -> Result<SemanticSnapshot, RuntimeError> {
         let url = self.current_url().await?;
         let title = self.title().await?;
@@ -130,7 +169,7 @@ impl LiveBrowser {
         let frame_id = self.target_id.as_str().to_string();
         let session_str = self.session_id.as_str().to_string();
 
-        let raw_nodes: Vec<RawNodeInput> = ax
+        let mut raw_nodes: Vec<RawNodeInput> = ax
             .nodes
             .into_iter()
             .filter_map(|node| {
@@ -205,6 +244,23 @@ impl LiveBrowser {
             })
             .collect();
 
+        // Enrich interactive nodes with real DOM attributes & bounding boxes for better locators.
+        for node in &mut raw_nodes {
+            if node.ignored || !SemanticRole::from_ax_role(&node.role).is_interactive() {
+                continue;
+            }
+            if let Ok(Some(meta)) = self.fetch_dom_meta(node.backend_node_id).await {
+                node.tag_name = meta.tag;
+                node.placeholder = meta.placeholder;
+                node.label = meta.label;
+                node.test_id = meta.test_id;
+                node.href = meta.href;
+                node.input_type = meta.input_type;
+                node.visible = meta.visible;
+                node.bbox = Some(BoundingBox::new(meta.x, meta.y, meta.width, meta.height));
+            }
+        }
+
         let mut builder = SnapshotBuilder::new(url, title, &frame_id)
             .with_generation(self.generation)
             .with_config(SnapshotBuilderConfig::default());
@@ -218,6 +274,89 @@ impl LiveBrowser {
     pub async fn snapshot_text(&mut self) -> Result<String, RuntimeError> {
         let snap = self.snapshot().await?;
         Ok(format_snapshot(&snap))
+    }
+
+    /// Probes the live DOM/layout actionability of `ref_id` including `elementFromPoint`.
+    pub async fn probe_element(&self, ref_id: &ElementRef) -> Result<ElementProbe, ActionError> {
+        let object_id = self
+            .resolve_ref(ref_id.as_str())
+            .await
+            .map_err(|e| match e {
+                RuntimeError::UnknownRef(_) => ActionError::UnknownRef {
+                    ref_id: ref_id.clone(),
+                },
+                other => ActionError::Backend {
+                    message: other.to_string(),
+                },
+            })?;
+
+        let params = runtime::CallFunctionOnParams {
+            function_declaration: r"function() {
+                const el = this;
+                if (!el || !el.isConnected) {
+                    return { attached: false, visible: false, enabled: false, hit_target_ok: false, obscured_by: null, x: 0, y: 0, width: 0, height: 0 };
+                }
+                const rect = el.getBoundingClientRect();
+                const style = window.getComputedStyle(el);
+                const visible = style.display !== 'none' && style.visibility !== 'hidden' && parseFloat(style.opacity || '1') > 0 && rect.width > 0 && rect.height > 0;
+                const enabled = !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+                let hit_target_ok = false;
+                let obscured_by = null;
+                if (visible) {
+                    const cx = rect.left + rect.width / 2;
+                    const cy = rect.top + rect.height / 2;
+                    const top = document.elementFromPoint(cx, cy);
+                    if (top === el || (top && el.contains(top))) {
+                        hit_target_ok = true;
+                    } else if (top) {
+                        const tag = top.tagName ? top.tagName.toLowerCase() : 'node';
+                        const id = top.id ? '#' + top.id : '';
+                        obscured_by = tag + id;
+                    }
+                }
+                return { attached: true, visible, enabled, hit_target_ok, obscured_by, x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+            }"
+            .to_string(),
+            object_id: Some(object_id),
+            return_by_value: Some(true),
+            ..runtime::CallFunctionOnParams::default()
+        };
+
+        let res = runtime::call_function_on(&self.client, &params, Some(&self.session_id))
+            .await
+            .map_err(|e| ActionError::Backend {
+                message: e.to_string(),
+            })?;
+        let val = res.result.value.ok_or_else(|| ActionError::Backend {
+            message: "empty probe payload".to_string(),
+        })?;
+        let payload: ProbePayload =
+            serde_json::from_value(val).map_err(|e| ActionError::Backend {
+                message: format!("invalid probe payload: {e}"),
+            })?;
+
+        Ok(ElementProbe {
+            attached: payload.attached,
+            visible: payload.visible,
+            enabled: payload.enabled,
+            bbox: if payload.attached {
+                Some(BoundingBox::new(
+                    payload.x,
+                    payload.y,
+                    payload.width,
+                    payload.height,
+                ))
+            } else {
+                None
+            },
+            hit_target_ok: payload.hit_target_ok,
+            obscured_by: payload.obscured_by,
+            visibility_reason: if payload.visible {
+                None
+            } else {
+                Some("hidden or zero-size".to_string())
+            },
+        })
     }
 
     /// Clicks the element referenced by `ref_id` (e.g. `"@e3"`).
@@ -259,6 +398,18 @@ impl LiveBrowser {
         Ok(())
     }
 
+    /// Hovers over the element referenced by `ref_id`.
+    pub async fn hover(&mut self, ref_id: &str) -> Result<(), RuntimeError> {
+        let object_id = self.resolve_ref(ref_id).await?;
+        self.call_on_object(
+            &object_id,
+            "function() { this.scrollIntoView({ block: 'center' }); this.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); return true; }",
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Evaluates a JS expression and returns its string value.
     pub async fn eval_string(&self, expression: &str) -> Result<String, RuntimeError> {
         let mut params = runtime::EvaluateParams::new(expression);
@@ -280,6 +431,66 @@ impl LiveBrowser {
         let _ = self.client.close().await;
         self.process.close().await?;
         Ok(())
+    }
+
+    async fn fetch_dom_meta(
+        &self,
+        backend_node_id: i64,
+    ) -> Result<Option<DomMetaPayload>, RuntimeError> {
+        let Ok(resolved) = dom::resolve_node(
+            &self.client,
+            &dom::ResolveNodeParams {
+                backend_node_id: Some(BackendNodeId::new(backend_node_id)),
+                ..dom::ResolveNodeParams::default()
+            },
+            Some(&self.session_id),
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        let Some(object_id) = resolved.object.object_id else {
+            return Ok(None);
+        };
+        let params = runtime::CallFunctionOnParams {
+            function_declaration: r"function() {
+                const el = this;
+                if (!el || !el.getBoundingClientRect) return null;
+                const r = el.getBoundingClientRect();
+                const s = window.getComputedStyle(el);
+                const visible = s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity || '1') > 0 && r.width > 0 && r.height > 0;
+                const lbl = el.id ? (document.querySelector('label[for=' + CSS.escape(el.id) + ']')?.textContent?.trim() || null) : null;
+                return {
+                    tag: el.tagName ? el.tagName.toLowerCase() : null,
+                    placeholder: el.getAttribute('placeholder'),
+                    label: el.getAttribute('aria-label') || lbl,
+                    test_id: el.getAttribute('data-testid') || el.getAttribute('data-test-id'),
+                    href: el.getAttribute('href'),
+                    input_type: el.getAttribute('type'),
+                    x: r.x,
+                    y: r.y,
+                    width: r.width,
+                    height: r.height,
+                    visible
+                };
+            }"
+            .to_string(),
+            object_id: Some(object_id),
+            return_by_value: Some(true),
+            ..runtime::CallFunctionOnParams::default()
+        };
+        let Ok(res) =
+            runtime::call_function_on(&self.client, &params, Some(&self.session_id)).await
+        else {
+            return Ok(None);
+        };
+        let Some(val) = res.result.value else {
+            return Ok(None);
+        };
+        if val.is_null() {
+            return Ok(None);
+        }
+        Ok(serde_json::from_value(val).ok())
     }
 
     async fn resolve_ref(&self, ref_id: &str) -> Result<String, RuntimeError> {
@@ -324,5 +535,79 @@ impl LiveBrowser {
             return Err(RuntimeError::JavaScript(exc.text));
         }
         Ok(())
+    }
+}
+
+/// [`ActionBackend`] implementation backed by a live [`LiveBrowser`] instance.
+#[derive(Debug, Clone)]
+pub struct CdpActionBackend {
+    browser: Arc<Mutex<LiveBrowser>>,
+}
+
+impl CdpActionBackend {
+    /// Creates a new [`CdpActionBackend`] wrapping a shared [`LiveBrowser`].
+    pub fn new(browser: Arc<Mutex<LiveBrowser>>) -> Self {
+        Self { browser }
+    }
+}
+
+#[async_trait]
+impl ActionBackend for CdpActionBackend {
+    async fn current_url(&self) -> Result<String, ActionError> {
+        self.browser
+            .lock()
+            .await
+            .current_url()
+            .await
+            .map_err(|e| ActionError::Backend {
+                message: e.to_string(),
+            })
+    }
+
+    async fn snapshot(&self) -> Result<SemanticSnapshot, ActionError> {
+        self.browser
+            .lock()
+            .await
+            .snapshot()
+            .await
+            .map_err(|e| ActionError::Backend {
+                message: e.to_string(),
+            })
+    }
+
+    async fn probe_element(&self, ref_id: &ElementRef) -> Result<ElementProbe, ActionError> {
+        self.browser.lock().await.probe_element(ref_id).await
+    }
+
+    async fn perform_action(&self, action: &ActionKind) -> Result<(), ActionError> {
+        let mut browser = self.browser.lock().await;
+        let res = match action {
+            ActionKind::Navigate { url } => browser.navigate(url).await.map(|_| ()),
+            ActionKind::Click { ref_id } => browser.click(ref_id.as_str()).await,
+            ActionKind::Fill { ref_id, value }
+            | ActionKind::Type {
+                ref_id,
+                text: value,
+                ..
+            } => browser.fill(ref_id.as_str(), value).await,
+            ActionKind::Hover { ref_id } => browser.hover(ref_id.as_str()).await,
+            ActionKind::WaitFor { .. } => Ok(()),
+            other => {
+                return Err(ActionError::Backend {
+                    message: format!("unsupported live CDP action: {}", other.name()),
+                });
+            }
+        };
+        res.map_err(|e| ActionError::Backend {
+            message: e.to_string(),
+        })
+    }
+
+    async fn drain_console_errors(&self) -> Result<Vec<String>, ActionError> {
+        Ok(Vec::new())
+    }
+
+    async fn drain_failed_requests(&self) -> Result<Vec<FailedRequest>, ActionError> {
+        Ok(Vec::new())
     }
 }
