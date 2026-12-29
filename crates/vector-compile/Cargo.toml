@@ -1,0 +1,16 @@
+[package]
+name = "vector-compile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+vector-dom.workspace = true
+vector-trace.workspace = true
