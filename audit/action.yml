@@ -1,0 +1,87 @@
+name: "Vector Audit"
+description: "Crawl a live URL for console errors, page exceptions, 4xx/5xx requests, and broken images — emit JUnit/Markdown and screenshots."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  url:
+    description: "Target preview or staging URL to audit"
+    required: true
+  crawl:
+    description: "Follow same-origin links across multiple pages"
+    required: false
+    default: "true"
+  max-pages:
+    description: "Maximum pages to visit when crawl is enabled"
+    required: false
+    default: "10"
+  format:
+    description: "Report format (text, json, markdown, or junit)"
+    required: false
+    default: "markdown"
+  report-out:
+    description: "Optional file path to write the rendered audit report"
+    required: false
+    default: ""
+  screenshot-dir:
+    description: "Optional directory to save PNG screenshots on error pages"
+    required: false
+    default: ""
+  emit-regression:
+    description: "Optional output path for a generated Playwright regression .spec.ts"
+    required: false
+    default: ""
+  storage-state:
+    description: "Optional Playwright storageState.json path for authenticated routes"
+    required: false
+    default: ""
+  fail-on-error:
+    description: "Exit non-zero if any error-level finding is detected"
+    required: false
+    default: "true"
+  version:
+    description: "Vector release tag to install (e.g. v0.4.0)"
+    required: false
+    default: "latest"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install Vector CLI
+      shell: bash
+      run: |
+        REPO="rufatazizzade/vector"
+        if [ "${{ inputs.version }}" = "latest" ]; then
+          URL="https://github.com/${REPO}/releases/latest/download/vector-linux-x64.tar.gz"
+        else
+          URL="https://github.com/${REPO}/releases/download/${{ inputs.version }}/vector-linux-x64.tar.gz"
+        fi
+        curl -fsSL "$URL" -o /tmp/vector.tar.gz
+        tar -xzf /tmp/vector.tar.gz -C /tmp
+        chmod +x /tmp/vector-linux-x64
+        mv /tmp/vector-linux-x64 /usr/local/bin/vector
+
+    - name: Run vector audit
+      shell: bash
+      run: |
+        ARGS=(audit "${{ inputs.url }}" --format "${{ inputs.format }}" --max-pages "${{ inputs.max-pages }}")
+        if [ "${{ inputs.crawl }}" = "true" ]; then
+          ARGS+=(--crawl)
+        fi
+        if [ "${{ inputs.fail-on-error }}" = "true" ]; then
+          ARGS+=(--fail-on-error)
+        fi
+        if [ -n "${{ inputs.report-out }}" ]; then
+          ARGS+=(--report-out "${{ inputs.report-out }}")
+        fi
+        if [ -n "${{ inputs.screenshot-dir }}" ]; then
+          ARGS+=(--screenshot-dir "${{ inputs.screenshot-dir }}")
+        fi
+        if [ -n "${{ inputs.emit-regression }}" ]; then
+          ARGS+=(--emit-regression "${{ inputs.emit-regression }}")
+        fi
+        if [ -n "${{ inputs.storage-state }}" ]; then
+          ARGS+=(--storage-state "${{ inputs.storage-state }}")
+        fi
+        vector "${ARGS[@]}"

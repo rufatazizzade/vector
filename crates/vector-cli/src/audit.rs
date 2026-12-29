@@ -18,6 +18,7 @@ pub enum AuditFormat {
     Text,
     Json,
     Markdown,
+    Junit,
 }
 
 impl AuditFormat {
@@ -26,7 +27,10 @@ impl AuditFormat {
             "text" => Ok(Self::Text),
             "json" => Ok(Self::Json),
             "markdown" | "md" => Ok(Self::Markdown),
-            other => bail!("unsupported audit format '{other}' (use text, json, or markdown)"),
+            "junit" | "xml" => Ok(Self::Junit),
+            other => {
+                bail!("unsupported audit format '{other}' (use text, json, markdown, or junit)")
+            }
         }
     }
 }
@@ -43,6 +47,7 @@ pub struct AuditOptions {
     pub max_pages: usize,
     pub emit_regression: Option<String>,
     pub screenshot_dir: Option<String>,
+    pub report_out: Option<String>,
     pub headful: bool,
 }
 
@@ -273,10 +278,24 @@ pub async fn run_audit(opts: AuditOptions) -> Result<()> {
         eprintln!("Wrote Playwright regression spec to {spec_path}");
     }
 
-    match opts.format {
-        AuditFormat::Text => print!("{}", report.to_text()),
-        AuditFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
-        AuditFormat::Markdown => print!("{}", report.to_markdown()),
+    let rendered = match opts.format {
+        AuditFormat::Text => report.to_text(),
+        AuditFormat::Json => format!("{}\n", serde_json::to_string_pretty(&report)?),
+        AuditFormat::Markdown => report.to_markdown(),
+        AuditFormat::Junit => report.to_junit_xml(),
+    };
+
+    if let Some(report_path) = &opts.report_out {
+        let path = std::path::Path::new(report_path);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+        }
+        tokio::fs::write(path, &rendered).await?;
+        eprintln!("Wrote audit report to {report_path}");
+    } else {
+        print!("{rendered}");
     }
 
     if opts.fail_on_error && !report.is_clean() {

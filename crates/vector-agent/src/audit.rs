@@ -158,6 +158,41 @@ impl AuditReport {
         out
     }
 
+    /// Formats the report as Jenkins / GitHub Actions compatible JUnit XML.
+    pub fn to_junit_xml(&self) -> String {
+        let mut out = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"vector-audit\" tests=\"{}\" failures=\"{}\">\n",
+            self.findings.len().max(1),
+            self.summary.errors
+        );
+        if self.findings.is_empty() {
+            out.push_str(&format!(
+                "  <testcase classname=\"vector.audit\" name=\"{}\" />\n",
+                xml_escape(&self.url)
+            ));
+        } else {
+            for f in &self.findings {
+                let name = xml_escape(&format!(
+                    "{:?}: {}",
+                    f.kind,
+                    f.target.as_deref().unwrap_or(&self.url)
+                ));
+                if f.severity == AuditSeverity::Error {
+                    let msg = xml_escape(&f.message);
+                    out.push_str(&format!(
+                        "  <testcase classname=\"vector.audit\" name=\"{name}\">\n    <failure message=\"{msg}\">{msg}</failure>\n  </testcase>\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "  <testcase classname=\"vector.audit\" name=\"{name}\" />\n"
+                    ));
+                }
+            }
+        }
+        out.push_str("</testsuite>\n");
+        out
+    }
+
     /// Emits a zero-LLM Playwright regression `.spec.ts` covering every audited route,
     /// asserting zero console errors, zero page exceptions, zero HTTP >= 400 responses,
     /// and zero broken images (`naturalWidth === 0`).
@@ -205,6 +240,15 @@ impl AuditReport {
         );
         out
     }
+}
+
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 /// Returns a canonicalized same-origin crawl URL (stripping `#fragment`),
@@ -362,5 +406,28 @@ mod tests {
         assert!(spec.contains("pageErrors"));
         assert!(spec.contains("badResponses"));
         assert!(spec.contains("brokenImages"));
+    }
+
+    #[test]
+    fn formats_valid_junit_xml_with_escaping() {
+        let clean = AuditReport::new("https://example.com/?a=1&b=2", "Home", "0", vec![]);
+        let clean_xml = clean.to_junit_xml();
+        assert!(clean_xml.contains("tests=\"1\" failures=\"0\""));
+        assert!(clean_xml.contains("https://example.com/?a=1&amp;b=2"));
+
+        let dirty = AuditReport::new(
+            "https://example.com",
+            "Home",
+            "0",
+            vec![AuditFinding {
+                kind: AuditFindingKind::ConsoleError,
+                severity: AuditSeverity::Error,
+                message: "bad <script> & \"quote\"".to_string(),
+                target: Some("https://example.com".to_string()),
+            }],
+        );
+        let dirty_xml = dirty.to_junit_xml();
+        assert!(dirty_xml.contains("failures=\"1\""));
+        assert!(dirty_xml.contains("&lt;script&gt; &amp; &quot;quote&quot;"));
     }
 }

@@ -158,7 +158,7 @@ enum Commands {
         /// Optional Playwright `storageState.json` file for authenticated routes.
         #[arg(long)]
         storage_state: Option<String>,
-        /// Output format: `text`, `json`, or `markdown`.
+        /// Output format: `text`, `json`, `markdown`, or `junit`.
         #[arg(long, default_value = "text")]
         format: String,
         /// Exit with non-zero status if any error-level finding is detected.
@@ -179,6 +179,9 @@ enum Commands {
         /// Save PNG screenshots to this directory for any page with error-level findings.
         #[arg(long)]
         screenshot_dir: Option<String>,
+        /// Optional file path to write the rendered audit report instead of stdout.
+        #[arg(long)]
+        report_out: Option<String>,
         /// Run Chrome visibly instead of headless.
         #[arg(long)]
         headful: bool,
@@ -340,6 +343,7 @@ async fn main() -> Result<()> {
             max_pages,
             emit_regression,
             screenshot_dir,
+            report_out,
             headful,
         } => {
             let format = audit::AuditFormat::parse(&format)?;
@@ -353,6 +357,7 @@ async fn main() -> Result<()> {
                 max_pages,
                 emit_regression,
                 screenshot_dir,
+                report_out,
                 headful,
             })
             .await?;
