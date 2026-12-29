@@ -72,6 +72,9 @@ vector heal https://app.example.com --from-log playwright.log --apply
 # Reuse an authenticated Playwright storageState.json session
 vector heal https://app.example.com --from-json playwright-report.json --storage-state auth.json --apply
 
+# Autonomous QA audit: crawl same-origin routes, flag objective bugs, capture error screenshots & emit regression spec
+vector audit https://app.example.com --crawl --max-pages 10 --screenshot-dir ./audit-shots --emit-regression tests/regressions.spec.ts --fail-on-error
+
 # MCP stdio server for coding agents
 vector mcp
 ```
