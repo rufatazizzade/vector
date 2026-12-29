@@ -359,3 +359,75 @@ async fn live_chrome_trace_to_playwright_spec() -> Result<(), Box<dyn std::error
     fixtures.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires local Chrome/Chromium; run with cargo test -p vector-daemon --test live_chrome -- --ignored"]
+async fn live_chrome_shadow_dom_form() -> Result<(), Box<dyn std::error::Error>> {
+    let fixtures = FixtureServer::start().await?;
+    let mut browser = LiveBrowser::launch_headless().await?;
+
+    let url = fixtures.url("/shadow");
+    browser.navigate(&url).await?;
+    let snap = browser.snapshot().await?;
+
+    let input = snap
+        .nodes
+        .iter()
+        .find(|n| {
+            matches!(n.role, SemanticRole::Textbox | SemanticRole::Searchbox)
+                && n.name.to_lowercase().contains("shadow")
+        })
+        .ok_or("expected Shadow Username input in AX tree")?;
+    let submit = snap
+        .nodes
+        .iter()
+        .find(|n| {
+            n.role == SemanticRole::Button && n.name.to_lowercase().contains("submit shadow form")
+        })
+        .ok_or("expected Submit Shadow Form button in AX tree")?;
+
+    let input_ref = input.ref_id.to_string();
+    let submit_ref = submit.ref_id.to_string();
+
+    browser.fill(&input_ref, "vector-shadow").await?;
+    browser.click(&submit_ref).await?;
+
+    let text = browser.eval_string("document.body.innerText").await?;
+    assert!(
+        text.contains("Shadow submitted: vector-shadow"),
+        "expected shadow submit status, got: {text}"
+    );
+
+    browser.close().await?;
+    fixtures.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Chrome/Chromium; run with cargo test -p vector-daemon --test live_chrome -- --ignored"]
+async fn live_chrome_iframe_loads_child_document() -> Result<(), Box<dyn std::error::Error>> {
+    let fixtures = FixtureServer::start().await?;
+    let mut browser = LiveBrowser::launch_headless().await?;
+
+    let url = fixtures.url("/iframe");
+    browser.navigate(&url).await?;
+
+    let mut frame_src = String::new();
+    for _ in 0..30 {
+        frame_src = browser
+            .eval_string("document.querySelector('iframe')?.contentDocument?.body?.innerText || ''")
+            .await?;
+        if !frame_src.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        !frame_src.is_empty(),
+        "expected embedded /iframe-child document to load inside parent /iframe"
+    );
+
+    browser.close().await?;
+    fixtures.shutdown().await?;
+    Ok(())
+}
