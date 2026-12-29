@@ -173,6 +173,9 @@ enum Commands {
         /// Maximum number of pages to visit when `--crawl` is enabled.
         #[arg(long, default_value_t = 10)]
         max_pages: usize,
+        /// Write a Playwright regression `.spec.ts` covering all audited routes.
+        #[arg(long)]
+        emit_regression: Option<String>,
         /// Run Chrome visibly instead of headless.
         #[arg(long)]
         headful: bool,
@@ -332,6 +335,7 @@ async fn main() -> Result<()> {
             settle_ms,
             crawl,
             max_pages,
+            emit_regression,
             headful,
         } => {
             let format = audit::AuditFormat::parse(&format)?;
@@ -343,6 +347,7 @@ async fn main() -> Result<()> {
                 settle_ms,
                 crawl,
                 max_pages,
+                emit_regression,
                 headful,
             })
             .await?;

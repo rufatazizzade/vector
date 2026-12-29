@@ -41,6 +41,7 @@ pub struct AuditOptions {
     pub settle_ms: u64,
     pub crawl: bool,
     pub max_pages: usize,
+    pub emit_regression: Option<String>,
     pub headful: bool,
 }
 
@@ -108,6 +109,7 @@ pub async fn run_audit(opts: AuditOptions) -> Result<()> {
     let mut findings = Vec::new();
     let mut first_url = opts.url.clone();
     let mut first_title = String::new();
+    let mut audited_routes: Vec<String> = Vec::new();
     let mut pages_audited: usize = 0;
 
     while let Some(target_url) = queue.pop_front() {
@@ -128,6 +130,7 @@ pub async fn run_audit(opts: AuditOptions) -> Result<()> {
             first_url.clone_from(&current_url);
             first_title = title;
         }
+        audited_routes.push(current_url.clone());
         pages_audited += 1;
 
         let telemetry = browser.drain_telemetry().await;
@@ -233,6 +236,17 @@ pub async fn run_audit(opts: AuditOptions) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let report = AuditReport::new(first_url, title_label, format!("{ts}"), findings);
+
+    if let Some(spec_path) = &opts.emit_regression {
+        let path = std::path::Path::new(spec_path);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+        }
+        tokio::fs::write(path, report.to_playwright_spec(&audited_routes)).await?;
+        eprintln!("Wrote Playwright regression spec to {spec_path}");
+    }
 
     match opts.format {
         AuditFormat::Text => print!("{}", report.to_text()),
