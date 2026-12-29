@@ -38,9 +38,7 @@ impl BrokenLocator {
     ) -> Self {
         let original_ts = locator.to_playwright_ts();
         let (role_hint, label_hint, text_hint) = match &locator {
-            PlaywrightLocator::Role { role, name, .. } => {
-                (Some(role.clone()), None, name.clone())
-            }
+            PlaywrightLocator::Role { role, name, .. } => (Some(role.clone()), None, name.clone()),
             PlaywrightLocator::Label { text, .. } => (None, Some(text.clone()), Some(text.clone())),
             PlaywrightLocator::TestId { test_id } => {
                 (None, Some(test_id.clone()), Some(test_id.clone()))

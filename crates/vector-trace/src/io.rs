@@ -71,7 +71,8 @@ impl AsyncTraceWriter {
         let mut this = Self {
             writer: AsyncBufWriter::new(file),
         };
-        this.append_event(&TraceEvent::Header(header.clone())).await?;
+        this.append_event(&TraceEvent::Header(header.clone()))
+            .await?;
         Ok(this)
     }
 

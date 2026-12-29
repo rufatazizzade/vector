@@ -481,7 +481,9 @@ pub const SPA_HTML: &str = r#"<!DOCTYPE html>
 /// Render the cookie-auth login page, optionally displaying an error message.
 pub fn login_html(error: Option<&str>) -> String {
     let error_block = error.map_or_else(String::new, |msg| {
-        format!(r#"<p id="login-error" role="alert" style="color:#b91c1c;font-weight:600;">{msg}</p>"#)
+        format!(
+            r#"<p id="login-error" role="alert" style="color:#b91c1c;font-weight:600;">{msg}</p>"#
+        )
     });
 
     format!(

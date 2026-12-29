@@ -235,7 +235,9 @@ impl CdpResponse {
         if let Some(error) = self.error {
             return Err(error);
         }
-        Ok(self.result.unwrap_or_else(|| Value::Object(serde_json::Map::new())))
+        Ok(self
+            .result
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new())))
     }
 
     /// Returns `true` if the response carries a protocol error.
@@ -299,7 +301,10 @@ mod tests {
     fn request_omits_absent_params_and_session_id() {
         let req = CdpRequest::new(1, "Browser.getVersion", None, None);
         let serialized = serde_json::to_value(&req).unwrap();
-        assert_eq!(serialized, json!({ "id": 1, "method": "Browser.getVersion" }));
+        assert_eq!(
+            serialized,
+            json!({ "id": 1, "method": "Browser.getVersion" })
+        );
         assert!(serialized.get("params").is_none());
         assert!(serialized.get("sessionId").is_none());
     }

@@ -133,7 +133,12 @@ pub fn synthesize_locators(node: &SemanticNode) -> Vec<PlaywrightLocator> {
         });
     }
 
-    if let Some(label) = node.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(label) = node
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         locators.push(PlaywrightLocator::Label {
             text: label.to_string(),
             exact: true,

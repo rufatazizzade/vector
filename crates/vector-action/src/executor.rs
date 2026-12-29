@@ -7,7 +7,9 @@ use tokio::sync::watch;
 use tracing::{debug, trace, warn};
 use vector_dom::{diff_snapshots, BoundingBox, ElementRef, SemanticSnapshot, SnapshotDiff};
 
-use crate::checks::{bbox_is_stable, check_actionability, ActionabilityReport, CheckPolicy, ElementProbe};
+use crate::checks::{
+    bbox_is_stable, check_actionability, ActionabilityReport, CheckPolicy, ElementProbe,
+};
 use crate::error::ActionError;
 use crate::result::{ActionResult, FailedRequest};
 use crate::spec::{ActionKind, ActionOptions, ActionRequest};
@@ -303,7 +305,10 @@ where
             }
             if let Some(substr) = url_contains {
                 if !snapshot.url.contains(substr) {
-                    missing.push(format!("url '{}' does not contain '{substr}'", snapshot.url));
+                    missing.push(format!(
+                        "url '{}' does not contain '{substr}'",
+                        snapshot.url
+                    ));
                 }
             }
 
@@ -327,11 +332,9 @@ where
 
 fn validate_request(request: &ActionRequest) -> Result<(), ActionError> {
     match &request.action {
-        ActionKind::Navigate { url } if url.trim().is_empty() => {
-            Err(ActionError::InvalidRequest {
-                reason: "navigate url must not be empty".to_string(),
-            })
-        }
+        ActionKind::Navigate { url } if url.trim().is_empty() => Err(ActionError::InvalidRequest {
+            reason: "navigate url must not be empty".to_string(),
+        }),
         ActionKind::Press { key, .. } if key.trim().is_empty() => {
             Err(ActionError::InvalidRequest {
                 reason: "press key must not be empty".to_string(),

@@ -81,10 +81,12 @@ impl BrowserProcess {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let mut child = command.spawn().map_err(|source| BrowserError::SpawnFailed {
-            path: executable_path.clone(),
-            source,
-        })?;
+        let mut child = command
+            .spawn()
+            .map_err(|source| BrowserError::SpawnFailed {
+                path: executable_path.clone(),
+                source,
+            })?;
 
         let stderr = child.stderr.take().ok_or(BrowserError::MissingStderr)?;
         let mut lines = BufReader::new(stderr).lines();

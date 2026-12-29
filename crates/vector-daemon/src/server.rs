@@ -188,7 +188,9 @@ pub fn handle_request(state: &mut DaemonState, request: DaemonRequest) -> Daemon
 }
 
 /// Start the Unix-socket listener server loop with a default [`DaemonState`].
-pub async fn run_server_with_default_state(socket_path: impl AsRef<Path>) -> Result<(), DaemonError> {
+pub async fn run_server_with_default_state(
+    socket_path: impl AsRef<Path>,
+) -> Result<(), DaemonError> {
     let state = Arc::new(Mutex::new(DaemonState::new()));
     run_server(socket_path, state).await
 }
@@ -308,7 +310,10 @@ mod tests {
         assert_eq!(ping.id, "1");
         assert_eq!(ping.result, Some(json!({ "pong": true })));
 
-        let status = handle_request(&mut state, DaemonRequest::with_id("2", DaemonCommand::Status));
+        let status = handle_request(
+            &mut state,
+            DaemonRequest::with_id("2", DaemonCommand::Status),
+        );
         assert!(status.ok);
         assert_eq!(status.id, "2");
         assert_eq!(state.request_count, 2);
@@ -331,7 +336,10 @@ mod tests {
         assert!(open.ok);
         assert_eq!(state.current_url.as_deref(), Some("https://example.com"));
 
-        let snap = handle_request(&mut state, DaemonRequest::with_id("snap-1", DaemonCommand::Snapshot));
+        let snap = handle_request(
+            &mut state,
+            DaemonRequest::with_id("snap-1", DaemonCommand::Snapshot),
+        );
         assert!(snap.ok);
         assert_eq!(
             snap.result,
@@ -372,14 +380,24 @@ mod tests {
 
         let bad_open = handle_request(
             &mut state,
-            DaemonRequest::with_id("1", DaemonCommand::Open { url: "   ".to_string() }),
+            DaemonRequest::with_id(
+                "1",
+                DaemonCommand::Open {
+                    url: "   ".to_string(),
+                },
+            ),
         );
         assert!(!bad_open.ok);
         assert!(bad_open.error.is_some());
 
         let bad_click = handle_request(
             &mut state,
-            DaemonRequest::with_id("2", DaemonCommand::Click { r#ref: String::new() }),
+            DaemonRequest::with_id(
+                "2",
+                DaemonCommand::Click {
+                    r#ref: String::new(),
+                },
+            ),
         );
         assert!(!bad_click.ok);
 
@@ -397,7 +415,12 @@ mod tests {
 
         let bad_trace = handle_request(
             &mut state,
-            DaemonRequest::with_id("4", DaemonCommand::Trace { path: String::new() }),
+            DaemonRequest::with_id(
+                "4",
+                DaemonCommand::Trace {
+                    path: String::new(),
+                },
+            ),
         );
         assert!(!bad_trace.ok);
 
@@ -415,7 +438,12 @@ mod tests {
 
         let bad_replay = handle_request(
             &mut state,
-            DaemonRequest::with_id("6", DaemonCommand::Replay { trace: String::new() }),
+            DaemonRequest::with_id(
+                "6",
+                DaemonCommand::Replay {
+                    trace: String::new(),
+                },
+            ),
         );
         assert!(!bad_replay.ok);
     }

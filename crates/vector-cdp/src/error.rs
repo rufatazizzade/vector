@@ -40,10 +40,7 @@ pub enum CdpError {
 
     /// A target session error occurred.
     #[error("CDP session error (session_id={session_id}): {message}")]
-    Session {
-        session_id: String,
-        message: String,
-    },
+    Session { session_id: String, message: String },
 
     /// Failed to serialize a request or deserialize a response or event payload.
     #[error("CDP serialization error: {0}")]

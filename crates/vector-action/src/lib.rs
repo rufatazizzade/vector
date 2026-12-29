@@ -33,7 +33,12 @@ mod tests {
 
     use super::*;
 
-    fn make_node(ref_str: &str, role: SemanticRole, name: &str, value: Option<&str>) -> SemanticNode {
+    fn make_node(
+        ref_str: &str,
+        role: SemanticRole,
+        name: &str,
+        value: Option<&str>,
+    ) -> SemanticNode {
         SemanticNode {
             ref_id: ElementRef::new(ref_str),
             role,
@@ -59,7 +64,12 @@ mod tests {
         }
     }
 
-    fn make_snapshot(url: &str, title: &str, generation: u64, nodes: Vec<SemanticNode>) -> SemanticSnapshot {
+    fn make_snapshot(
+        url: &str,
+        title: &str,
+        generation: u64,
+        nodes: Vec<SemanticNode>,
+    ) -> SemanticSnapshot {
         let ref_map = nodes
             .iter()
             .map(|n| (n.ref_id.clone(), n.target.clone()))
@@ -96,9 +106,12 @@ mod tests {
 
     impl MockBackend {
         fn new(initial: SemanticSnapshot) -> Self {
+            let mut snapshots = VecDeque::new();
+            snapshots.push_back(initial.clone());
             Self {
                 state: Arc::new(Mutex::new(MockState {
                     url: initial.url.clone(),
+                    snapshots,
                     last_snapshot: Some(initial),
                     default_probe: Some(Ok(ElementProbe::default())),
                     ..MockState::default()
@@ -152,9 +165,12 @@ mod tests {
                 state.last_snapshot = Some(next.clone());
                 return Ok(next);
             }
-            state.last_snapshot.clone().ok_or_else(|| ActionError::Backend {
-                message: "no snapshot configured".to_string(),
-            })
+            state
+                .last_snapshot
+                .clone()
+                .ok_or_else(|| ActionError::Backend {
+                    message: "no snapshot configured".to_string(),
+                })
         }
 
         async fn probe_element(&self, _ref_id: &ElementRef) -> Result<ElementProbe, ActionError> {
@@ -622,7 +638,12 @@ mod tests {
             "https://example.com",
             "Done",
             3,
-            vec![make_node("@e1", SemanticRole::Status, "Saved successfully", None)],
+            vec![make_node(
+                "@e1",
+                SemanticRole::Status,
+                "Saved successfully",
+                None,
+            )],
         );
 
         let backend = MockBackend::new(s1);

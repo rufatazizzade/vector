@@ -141,12 +141,12 @@ impl StorageState {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(|source| BrowserError::StorageIo {
+                tokio::fs::create_dir_all(parent).await.map_err(|source| {
+                    BrowserError::StorageIo {
                         path: parent.to_path_buf(),
                         source,
-                    })?;
+                    }
+                })?;
             }
         }
         let json = self.to_json_pretty()?;

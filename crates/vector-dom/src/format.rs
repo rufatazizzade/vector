@@ -13,12 +13,12 @@ pub fn format_node(node: &SemanticNode) -> String {
         let _ = write!(out, " \"{}\"", escape_display_quotes(&node.name));
     }
 
-    if let Some(placeholder) = node
-        .placeholder
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        let _ = write!(out, " placeholder=\"{}\"", escape_display_quotes(placeholder));
+    if let Some(placeholder) = node.placeholder.as_deref().filter(|s| !s.trim().is_empty()) {
+        let _ = write!(
+            out,
+            " placeholder=\"{}\"",
+            escape_display_quotes(placeholder)
+        );
     }
 
     if let Some(value) = node.value.as_deref().filter(|s| !s.is_empty()) {

@@ -170,13 +170,16 @@ pub fn check_actionability(
     }
 
     if !visible {
-        let reason = probe.visibility_reason.clone().unwrap_or_else(|| match probe.bbox {
-            None => "element has no layout bounding box".to_string(),
-            Some(b) if b.is_zero_size() => {
-                format!("element has zero size ({}x{})", b.width, b.height)
-            }
-            Some(_) => "element is hidden".to_string(),
-        });
+        let reason = probe
+            .visibility_reason
+            .clone()
+            .unwrap_or_else(|| match probe.bbox {
+                None => "element has no layout bounding box".to_string(),
+                Some(b) if b.is_zero_size() => {
+                    format!("element has zero size ({}x{})", b.width, b.height)
+                }
+                Some(_) => "element is hidden".to_string(),
+            });
         let err = ActionError::NotVisible {
             ref_id: ref_id.clone(),
             reason,

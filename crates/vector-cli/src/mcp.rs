@@ -14,6 +14,7 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 #[derive(Debug, Clone, Deserialize)]
 pub struct JsonRpcRequest {
     /// JSON-RPC version string (expected `"2.0"`).
+    #[allow(dead_code)]
     pub jsonrpc: String,
     /// Request identifier; `None` indicates a notification.
     #[serde(default)]
@@ -233,9 +234,7 @@ pub fn handle_static_request(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
 
     let response = match req.method.as_str() {
         "initialize" => JsonRpcResponse::ok(req.id.clone(), initialize_result()),
-        "tools/list" => {
-            JsonRpcResponse::ok(req.id.clone(), json!({ "tools": tool_definitions() }))
-        }
+        "tools/list" => JsonRpcResponse::ok(req.id.clone(), json!({ "tools": tool_definitions() })),
         "ping" => JsonRpcResponse::ok(req.id.clone(), json!({})),
         method => JsonRpcResponse::err(
             req.id.clone(),
@@ -338,7 +337,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn initialize_returns_protocol_version_and_tools_capability() -> Result<(), Box<dyn std::error::Error>> {
+    fn initialize_returns_protocol_version_and_tools_capability(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let req = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             id: Some(json!(1)),

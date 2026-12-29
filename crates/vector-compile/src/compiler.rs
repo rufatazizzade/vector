@@ -9,7 +9,10 @@ use crate::error::CompileError;
 use crate::options::CompileOptions;
 
 /// Compiles a recorded [`TraceDocument`] into a readable, idiomatic Playwright TypeScript spec.
-pub fn compile_trace(trace: &TraceDocument, options: &CompileOptions) -> Result<String, CompileError> {
+pub fn compile_trace(
+    trace: &TraceDocument,
+    options: &CompileOptions,
+) -> Result<String, CompileError> {
     if trace.steps.is_empty() {
         return Err(CompileError::EmptyTrace);
     }
@@ -167,7 +170,11 @@ fn compile_operation(
                     .iter()
                     .map(|v| format!("'{}'", escape_ts_string(v)))
                     .collect();
-                let _ = writeln!(out, "  await {rendered}.selectOption([{}]);", items.join(", "));
+                let _ = writeln!(
+                    out,
+                    "  await {rendered}.selectOption([{}]);",
+                    items.join(", ")
+                );
             }
         }
         TraceOperation::Check => {
@@ -185,7 +192,11 @@ fn compile_operation(
         TraceOperation::Press { key } => {
             let escaped = escape_ts_string(key);
             if let Some(loc) = select_locator(&step.locators, options.prefer_testid) {
-                let _ = writeln!(out, "  await {}.press('{escaped}');", loc.to_playwright_ts());
+                let _ = writeln!(
+                    out,
+                    "  await {}.press('{escaped}');",
+                    loc.to_playwright_ts()
+                );
             } else {
                 let _ = writeln!(out, "  await page.keyboard.press('{escaped}');");
             }
@@ -348,10 +359,8 @@ fn require_locator<'a>(
     action: &'static str,
     prefer_testid: bool,
 ) -> Result<&'a PlaywrightLocator, CompileError> {
-    select_locator(&step.locators, prefer_testid).ok_or(CompileError::MissingLocator {
-        step_index,
-        action,
-    })
+    select_locator(&step.locators, prefer_testid)
+        .ok_or(CompileError::MissingLocator { step_index, action })
 }
 
 /// Selects the best locator from a slice, optionally preferring `TestId`.

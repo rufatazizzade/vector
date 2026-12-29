@@ -42,10 +42,7 @@ mod tests {
         }
 
         fn call_count(&self) -> usize {
-            self.recorded_messages
-                .lock()
-                .map(|m| m.len())
-                .unwrap_or(0)
+            self.recorded_messages.lock().map(|m| m.len()).unwrap_or(0)
         }
     }
 
@@ -63,11 +60,7 @@ mod tests {
             if let Ok(mut recorded) = self.recorded_messages.lock() {
                 recorded.push(messages.to_vec());
             }
-            let next = self
-                .responses
-                .lock()
-                .ok()
-                .and_then(|mut q| q.pop_front());
+            let next = self.responses.lock().ok().and_then(|mut q| q.pop_front());
             next.unwrap_or_else(|| Err(AgentError::Provider("no mock responses left".to_string())))
         }
     }
@@ -134,7 +127,10 @@ mod tests {
         );
         for tool in &tools {
             assert!(!tool.description.is_empty());
-            assert_eq!(tool.parameters.get("type").and_then(|v| v.as_str()), Some("object"));
+            assert_eq!(
+                tool.parameters.get("type").and_then(|v| v.as_str()),
+                Some("object")
+            );
         }
     }
 
@@ -225,16 +221,17 @@ mod tests {
         r1.input_tokens = Some(100);
         r1.output_tokens = Some(25);
 
-        let mut r2 = LlmResponse::with_tool_calls(vec![ToolCall::new(
-            "call-2",
-            "snapshot",
-            json!({}),
-        )]);
+        let mut r2 =
+            LlmResponse::with_tool_calls(vec![ToolCall::new("call-2", "snapshot", json!({}))]);
         r2.input_tokens = Some(120);
         r2.output_tokens = Some(15);
 
         let mut r3 = LlmResponse::with_tool_calls(vec![
-            ToolCall::new("call-3", "fill", json!({ "ref_id": "@e1", "value": "alice" })),
+            ToolCall::new(
+                "call-3",
+                "fill",
+                json!({ "ref_id": "@e1", "value": "alice" }),
+            ),
             ToolCall::new("call-4", "click", json!({ "ref_id": "@e2" })),
         ]);
         r3.input_tokens = Some(140);
@@ -375,10 +372,7 @@ mod tests {
                 json!({ "ref_id": "@e1" }),
             )])),
         ]);
-        let executor = MockExecutor::new(vec![
-            Ok("nav".to_string()),
-            Ok("snap".to_string()),
-        ]);
+        let executor = MockExecutor::new(vec![Ok("nav".to_string()), Ok("snap".to_string())]);
 
         let config = AgentConfig {
             max_steps: 2,

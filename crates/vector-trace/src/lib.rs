@@ -12,8 +12,8 @@ pub use io::{
 };
 pub use replay::{verify_replay_plan, ReplayReport, ReplayStepOutcome, ReplayStepStatus};
 pub use schema::{
-    StepOutcome, TraceAssertion, TraceDocument, TraceEvent, TraceHeader, TraceOperation,
-    TraceStep, SCHEMA_VERSION,
+    StepOutcome, TraceAssertion, TraceDocument, TraceEvent, TraceHeader, TraceOperation, TraceStep,
+    SCHEMA_VERSION,
 };
 
 #[cfg(test)]

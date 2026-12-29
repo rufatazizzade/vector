@@ -5,8 +5,7 @@ mod mcp;
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use vector_daemon::{
-    run_server_with_default_state, DaemonClient, DaemonCommand, DaemonResponse,
-    DEFAULT_SOCKET_PATH,
+    run_server_with_default_state, DaemonClient, DaemonCommand, DaemonResponse, DEFAULT_SOCKET_PATH,
 };
 
 /// Top-level CLI arguments for `vector`.

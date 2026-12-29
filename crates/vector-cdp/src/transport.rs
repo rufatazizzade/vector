@@ -328,7 +328,9 @@ impl CdpClient {
             .ok_or_else(|| {
                 CdpError::session(
                     "",
-                    format!("Target.attachToTarget response missing sessionId for target {target_id}"),
+                    format!(
+                        "Target.attachToTarget response missing sessionId for target {target_id}"
+                    ),
                 )
             })?;
 
@@ -404,7 +406,10 @@ async fn handle_text_frame(
             if let Some(tx) = sender {
                 let _ = tx.send(response);
             } else {
-                trace!(id = response.id, "dropping response for unknown or timed-out request");
+                trace!(
+                    id = response.id,
+                    "dropping response for unknown or timed-out request"
+                );
             }
         }
         Ok(CdpMessage::Event(event)) => {

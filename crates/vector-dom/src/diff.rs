@@ -167,13 +167,25 @@ fn diff_node_fields(before: &SemanticNode, after: &SemanticNode, out: &mut Vec<N
     let ref_id = &before.ref_id;
 
     if before.role != after.role {
-        push_change(out, ref_id, "role", before.role.as_str(), after.role.as_str());
+        push_change(
+            out,
+            ref_id,
+            "role",
+            before.role.as_str(),
+            after.role.as_str(),
+        );
     }
     if before.name != after.name {
         push_change(out, ref_id, "name", &before.name, &after.name);
     }
     if before.value != after.value {
-        push_opt_change(out, ref_id, "value", before.value.as_deref(), after.value.as_deref());
+        push_opt_change(
+            out,
+            ref_id,
+            "value",
+            before.value.as_deref(),
+            after.value.as_deref(),
+        );
     }
     if before.state.enabled != after.state.enabled {
         push_change(
@@ -194,7 +206,13 @@ fn diff_node_fields(before: &SemanticNode, after: &SemanticNode, out: &mut Vec<N
         );
     }
     if before.state.checked != after.state.checked {
-        push_opt_bool_change(out, ref_id, "checked", before.state.checked, after.state.checked);
+        push_opt_bool_change(
+            out,
+            ref_id,
+            "checked",
+            before.state.checked,
+            after.state.checked,
+        );
     }
     if before.state.selected != after.state.selected {
         push_opt_bool_change(
@@ -260,11 +278,23 @@ fn diff_node_fields(before: &SemanticNode, after: &SemanticNode, out: &mut Vec<N
         );
     }
     if before.href != after.href {
-        push_opt_change(out, ref_id, "href", before.href.as_deref(), after.href.as_deref());
+        push_opt_change(
+            out,
+            ref_id,
+            "href",
+            before.href.as_deref(),
+            after.href.as_deref(),
+        );
     }
 }
 
-fn push_change(out: &mut Vec<NodeChange>, ref_id: &ElementRef, field: &str, before: &str, after: &str) {
+fn push_change(
+    out: &mut Vec<NodeChange>,
+    ref_id: &ElementRef,
+    field: &str,
+    before: &str,
+    after: &str,
+) {
     out.push(NodeChange::Changed {
         ref_id: ref_id.clone(),
         field: field.to_string(),
@@ -280,7 +310,13 @@ fn push_opt_change(
     before: Option<&str>,
     after: Option<&str>,
 ) {
-    push_change(out, ref_id, field, before.unwrap_or(""), after.unwrap_or(""));
+    push_change(
+        out,
+        ref_id,
+        field,
+        before.unwrap_or(""),
+        after.unwrap_or(""),
+    );
 }
 
 fn push_opt_bool_change(

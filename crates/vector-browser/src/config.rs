@@ -185,7 +185,10 @@ impl LaunchConfig {
         }
 
         if let Some(ref viewport) = self.context.viewport {
-            args.push(format!("--window-size={},{}", viewport.width, viewport.height));
+            args.push(format!(
+                "--window-size={},{}",
+                viewport.width, viewport.height
+            ));
             if (viewport.device_scale_factor - 1.0).abs() > f64::EPSILON {
                 args.push(format!(
                     "--force-device-scale-factor={}",
@@ -285,6 +288,8 @@ mod tests {
         };
         let args = config.build_args();
         assert!(args.contains(&"--window-size=1280,720".to_string()));
-        assert!(!args.iter().any(|a| a.starts_with("--force-device-scale-factor=")));
+        assert!(!args
+            .iter()
+            .any(|a| a.starts_with("--force-device-scale-factor=")));
     }
 }

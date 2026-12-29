@@ -34,7 +34,10 @@ impl DaemonClient {
     }
 
     /// Send a single [`DaemonRequest`] over the Unix socket and read its [`DaemonResponse`].
-    pub async fn send_request(&self, request: &DaemonRequest) -> Result<DaemonResponse, DaemonError> {
+    pub async fn send_request(
+        &self,
+        request: &DaemonRequest,
+    ) -> Result<DaemonResponse, DaemonError> {
         let stream = UnixStream::connect(&self.socket_path).await?;
         let (reader, mut writer) = stream.into_split();
 
@@ -76,10 +79,12 @@ mod tests {
 
     #[tokio::test]
     async fn client_server_round_trip_and_shutdown() -> Result<(), Box<dyn std::error::Error>> {
-        let sock = std::env::temp_dir().join(format!("vector-daemon-test-{}.sock", Uuid::new_v4()));
+        let id = Uuid::new_v4().simple().to_string();
+        let sock = std::path::PathBuf::from(format!("/tmp/vd-{}.sock", &id[..12]));
         let server_sock = sock.clone();
 
-        let server_task = tokio::spawn(async move { run_server_with_default_state(server_sock).await });
+        let server_task =
+            tokio::spawn(async move { run_server_with_default_state(server_sock).await });
 
         // Wait briefly for the listener socket to bind.
         for _ in 0..40 {

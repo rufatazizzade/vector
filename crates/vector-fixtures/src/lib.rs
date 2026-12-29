@@ -19,7 +19,8 @@ use tokio::task::JoinHandle;
 
 const SESSION_COOKIE_NAME: &str = "vector_session";
 const SESSION_COOKIE_VALUE: &str = "demo-authenticated";
-const SET_SESSION_COOKIE: &str = "vector_session=demo-authenticated; Path=/; HttpOnly; SameSite=Lax";
+const SET_SESSION_COOKIE: &str =
+    "vector_session=demo-authenticated; Path=/; HttpOnly; SameSite=Lax";
 const CLEAR_SESSION_COOKIE: &str = "vector_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0";
 
 /// Errors returned by [`FixtureServer`] lifecycle operations.
@@ -296,7 +297,12 @@ mod tests {
         let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap();
         let mut lines = head.split("\r\n");
         let status_line = lines.next().unwrap();
-        let status: u16 = status_line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
         let headers = lines
             .filter_map(|line| {
                 line.split_once(':')

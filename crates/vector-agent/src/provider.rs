@@ -228,8 +228,9 @@ pub fn default_browser_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "click".to_string(),
-            description: "Click an interactive element identified by its semantic ref (e.g. '@e1')."
-                .to_string(),
+            description:
+                "Click an interactive element identified by its semantic ref (e.g. '@e1')."
+                    .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -244,7 +245,8 @@ pub fn default_browser_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "fill".to_string(),
-            description: "Fill a text input or textarea identified by its semantic ref.".to_string(),
+            description: "Fill a text input or textarea identified by its semantic ref."
+                .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {

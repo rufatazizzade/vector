@@ -337,7 +337,9 @@ pub mod page {
         client: &CdpClient,
         session_id: Option<&SessionId>,
     ) -> CdpResult<()> {
-        let _: Value = client.send_no_params("Page.bringToFront", session_id).await?;
+        let _: Value = client
+            .send_no_params("Page.bringToFront", session_id)
+            .await?;
         Ok(())
     }
 
@@ -705,7 +707,9 @@ pub mod dom {
         params: &QuerySelectorAllParams,
         session_id: Option<&SessionId>,
     ) -> CdpResult<QuerySelectorAllResult> {
-        client.send("DOM.querySelectorAll", params, session_id).await
+        client
+            .send("DOM.querySelectorAll", params, session_id)
+            .await
     }
 
     pub async fn describe_node(
@@ -780,7 +784,7 @@ pub mod dom_snapshot {
         pub value: Vec<i64>,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct RareBooleanData {
         pub index: Vec<i64>,
@@ -943,7 +947,11 @@ pub mod accessibility {
         pub parent_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub child_ids: Option<Vec<String>>,
-        #[serde(rename = "backendDOMNodeId", default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "backendDOMNodeId",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
         pub backend_dom_node_id: Option<BackendNodeId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub frame_id: Option<FrameId>,
@@ -1187,7 +1195,11 @@ pub mod network {
         pub status_text: String,
         pub headers: HashMap<String, Value>,
         pub mime_type: String,
-        #[serde(rename = "remoteIPAddress", default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "remoteIPAddress",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
         pub remote_ip_address: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub remote_port: Option<i64>,

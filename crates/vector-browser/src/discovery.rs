@@ -42,7 +42,11 @@ pub const PATH_CANDIDATES: &[&str] = &[
 pub fn find_chrome() -> Result<PathBuf, BrowserError> {
     let env_override = std::env::var_os(CHROME_PATH_ENV).map(PathBuf::from);
     let platform_candidates = platform_candidates();
-    find_chrome_with(env_override.as_deref(), platform_candidates, PATH_CANDIDATES)
+    find_chrome_with(
+        env_override.as_deref(),
+        platform_candidates,
+        PATH_CANDIDATES,
+    )
 }
 
 /// Returns the default candidate paths for the current platform.

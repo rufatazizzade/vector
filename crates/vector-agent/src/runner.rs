@@ -7,9 +7,7 @@ use tracing::{debug, warn};
 
 use crate::error::AgentError;
 use crate::loop_guard::LoopGuard;
-use crate::provider::{
-    default_browser_tools, LlmMessage, LlmProvider, ToolCall, ToolDefinition,
-};
+use crate::provider::{default_browser_tools, LlmMessage, LlmProvider, ToolCall, ToolDefinition};
 
 const DEFAULT_SYSTEM_PROMPT: &str = "You are Vector, a precise browser automation agent. \
 Use the provided tools to inspect the page via semantic snapshots, perform actions using \
@@ -236,7 +234,11 @@ impl AgentRunner {
                     let success = status.eq_ignore_ascii_case("completed");
 
                     let finish_output = format!("finished with status '{status}'");
-                    messages.push(LlmMessage::tool_result(&call.id, &call.name, &finish_output));
+                    messages.push(LlmMessage::tool_result(
+                        &call.id,
+                        &call.name,
+                        &finish_output,
+                    ));
                     step_logs.push(AgentStepLog {
                         step: current_step,
                         tool_name: Some(call.name),
