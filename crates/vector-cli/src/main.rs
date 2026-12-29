@@ -113,6 +113,9 @@ enum Commands {
         /// Optional Playwright CI failure log file to parse broken locators from.
         #[arg(long)]
         from_log: Option<String>,
+        /// Optional Playwright JSON reporter file (`--reporter=json`) to parse failures from.
+        #[arg(long)]
+        from_json: Option<String>,
         /// Automatically apply verified replacements to spec files on disk.
         #[arg(long)]
         apply: bool,
@@ -260,6 +263,7 @@ async fn main() -> Result<()> {
         Commands::Heal {
             url,
             from_log,
+            from_json,
             apply,
             file,
             line,
@@ -274,6 +278,7 @@ async fn main() -> Result<()> {
             heal::run_heal(heal::HealOptions {
                 url,
                 from_log,
+                from_json,
                 apply,
                 file,
                 line,

@@ -66,7 +66,7 @@ pub fn parse_playwright_failures(output: &str) -> Vec<ParsedFailure> {
 
 /// Returns the line number when `line` is the highlighted failing line (`>  7 | ...`)
 /// of a Playwright code frame.
-fn extract_code_frame_line(line: &str) -> Option<usize> {
+pub(crate) fn extract_code_frame_line(line: &str) -> Option<usize> {
     let after_marker = line.trim_start().strip_prefix('>')?;
     let (num_part, _) = after_marker.split_once('|')?;
     let num_str = num_part.trim();
@@ -77,7 +77,7 @@ fn extract_code_frame_line(line: &str) -> Option<usize> {
 }
 
 /// Returns `true` for non-failing Playwright code-frame context lines (`   6 | ...`).
-fn is_code_frame_context_line(line: &str) -> bool {
+pub(crate) fn is_code_frame_context_line(line: &str) -> bool {
     let trimmed = line.trim_start();
     if trimmed.starts_with('>') {
         return false;
@@ -120,7 +120,7 @@ fn extract_spec_location(line: &str) -> Option<(String, usize)> {
     None
 }
 
-fn extract_locator_from_line(line: &str) -> Option<(PlaywrightLocator, String)> {
+pub(crate) fn extract_locator_from_line(line: &str) -> Option<(PlaywrightLocator, String)> {
     if let Some(args) = slice_call_args(line, "getByRole(") {
         let role = extract_quoted_arg(args)?;
         let name = extract_name_option(args);
