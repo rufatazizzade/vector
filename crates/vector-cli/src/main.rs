@@ -143,9 +143,12 @@ enum Commands {
         /// Bind address for the UI server.
         #[arg(long, default_value = "127.0.0.1:4173")]
         addr: String,
-        /// Attach a live headless Chromium browser to the UI.
+        /// Attach a live Chromium browser to the UI.
         #[arg(long)]
         live: bool,
+        /// Show the Chrome browser window visibly (implies --live).
+        #[arg(long)]
+        headful: bool,
     },
 }
 
@@ -274,11 +277,20 @@ async fn main() -> Result<()> {
             })
             .await?;
         }
-        Commands::Ui { addr, live } => {
+        Commands::Ui {
+            addr,
+            live,
+            headful,
+        } => {
             let mut state = DaemonState::new();
-            if live {
-                state.browser = Some(LiveBrowser::launch_headless().await?);
+            if live || headful {
+                let config = LaunchConfig {
+                    headless: !headful,
+                    ..LaunchConfig::default()
+                };
+                state.browser = Some(LiveBrowser::launch(config).await?);
             }
+            println!("Vector UI running at http://{addr}");
             vector_daemon::ui::serve_ui(&addr, Arc::new(Mutex::new(state))).await?;
         }
     }
