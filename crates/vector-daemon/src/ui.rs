@@ -642,6 +642,14 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
             <button type="submit" class="btn btn-primary" id="go-btn">Go</button>
             <button type="button" class="btn" id="refresh-snapshot-btn">Refresh Snapshot</button>
           </form>
+          <div class="url-bar" style="margin-top: 10px;">
+            <input type="text" class="input" id="ref-input" placeholder="@e1" style="max-width: 110px; font-family: var(--font-mono);" autocomplete="off">
+            <input type="text" class="input" id="fill-value-input" placeholder="Value for Fill (optional)" autocomplete="off">
+            <button type="button" class="btn" id="click-ref-btn">Click</button>
+            <button type="button" class="btn" id="fill-ref-btn">Fill</button>
+            <button type="button" class="btn" id="start-trace-btn">Start Trace</button>
+            <button type="button" class="btn btn-primary" id="compile-spec-btn">Compile .spec.ts</button>
+          </div>
           <div class="notice" id="session-notice"></div>
         </div>
       </div>
@@ -898,6 +906,88 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
     document.getElementById('refresh-snapshot-btn').addEventListener('click', refreshSnapshot);
     document.getElementById('refresh-status-btn').addEventListener('click', refreshStatus);
+    document.getElementById('click-ref-btn').addEventListener('click', async () => {
+      const ref = (document.getElementById('ref-input').value || '').trim();
+      if (!ref) { setNotice('Enter an element ref like @e1.', true); return; }
+      try {
+        const res = await fetch('/api/click', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ref }),
+        });
+        const data = await res.json();
+        if (data && data.ok) {
+          sessionSteps.push({ op: 'click', ref, label: 'click ' + ref });
+          renderTraceAndSpec();
+          setNotice('Clicked ' + ref, false);
+          await refreshSnapshot();
+          await refreshStatus();
+        } else {
+          setNotice((data && data.error) || 'Click failed.', true);
+        }
+      } catch (err) {
+        setNotice('Click request failed.', true);
+      }
+    });
+    document.getElementById('fill-ref-btn').addEventListener('click', async () => {
+      const ref = (document.getElementById('ref-input').value || '').trim();
+      const value = document.getElementById('fill-value-input').value || '';
+      if (!ref) { setNotice('Enter an element ref like @e1.', true); return; }
+      try {
+        const res = await fetch('/api/fill', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ref, value }),
+        });
+        const data = await res.json();
+        if (data && data.ok) {
+          sessionSteps.push({ op: 'fill', ref, value, label: 'fill ' + ref + ' "' + value + '"' });
+          renderTraceAndSpec();
+          setNotice('Filled ' + ref, false);
+          await refreshSnapshot();
+          await refreshStatus();
+        } else {
+          setNotice((data && data.error) || 'Fill failed.', true);
+        }
+      } catch (err) {
+        setNotice('Fill request failed.', true);
+      }
+    });
+    document.getElementById('start-trace-btn').addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/trace', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: '/tmp/vector-ui-session.jsonl' }),
+        });
+        const data = await res.json();
+        if (data && data.ok) {
+          setNotice('Recording trace to /tmp/vector-ui-session.jsonl', false);
+          await refreshStatus();
+        } else {
+          setNotice((data && data.error) || 'Failed to start trace.', true);
+        }
+      } catch (err) {
+        setNotice('Trace request failed.', true);
+      }
+    });
+    document.getElementById('compile-spec-btn').addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/compile', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ trace: '/tmp/vector-ui-session.jsonl', out: '/tmp/vector-ui-session.spec.ts' }),
+        });
+        const data = await res.json();
+        if (data && data.ok) {
+          setNotice('Compiled /tmp/vector-ui-session.spec.ts', false);
+        } else {
+          setNotice((data && data.error) || 'Compile failed (start trace first).', true);
+        }
+      } catch (err) {
+        setNotice('Compile request failed.', true);
+      }
+    });
     document.getElementById('copy-spec-btn').addEventListener('click', async () => {
       const text = document.getElementById('spec-viewer').textContent || '';
       if (navigator.clipboard && navigator.clipboard.writeText) {
