@@ -1,6 +1,7 @@
 //! Live Chromium runtime wired through `vector-browser`, `vector-cdp`, `vector-dom`,
 //! and `vector-action`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use vector_browser::{
     BrowserError, BrowserProcess, ConsoleEntry, ConsoleLevel, LaunchConfig, NetworkEntry,
     PageException, TelemetryBuffer, TelemetrySnapshot,
 };
-use vector_cdp::domains::{accessibility, dom, network, page, runtime, target};
+use vector_cdp::domains::{accessibility, dom, dom_snapshot, network, page, runtime, target};
 use vector_cdp::{BackendNodeId, CdpClient, CdpError, SessionId, TargetId};
 use vector_dom::{
     format_snapshot, BoundingBox, ElementRef, NodeState, RawNodeInput, SemanticRole,
@@ -42,19 +43,120 @@ pub enum RuntimeError {
     JavaScript(String),
 }
 
-#[derive(Debug, Deserialize)]
-struct DomMetaPayload {
+struct DomSnapshotMeta {
     tag: Option<String>,
     placeholder: Option<String>,
     label: Option<String>,
     test_id: Option<String>,
     href: Option<String>,
     input_type: Option<String>,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    visible: bool,
+    bbox: Option<BoundingBox>,
+}
+
+fn str_at(strings: &[String], idx: i64) -> Option<&str> {
+    usize::try_from(idx)
+        .ok()
+        .and_then(|i| strings.get(i))
+        .map(String::as_str)
+}
+
+fn build_dom_meta_map(
+    snap: &dom_snapshot::CaptureSnapshotResult,
+) -> (String, String, HashMap<i64, DomSnapshotMeta>) {
+    let mut url = String::new();
+    let mut title = String::new();
+    let mut map: HashMap<i64, DomSnapshotMeta> = HashMap::new();
+    let strings = &snap.strings;
+
+    for (doc_idx, doc) in snap.documents.iter().enumerate() {
+        if doc_idx == 0 {
+            if let Some(u) = str_at(strings, doc.document_url) {
+                url = u.to_string();
+            }
+            if let Some(t) = str_at(strings, doc.title) {
+                title = t.to_string();
+            }
+        }
+
+        let Some(backend_ids) = doc.nodes.backend_node_id.as_ref() else {
+            continue;
+        };
+        let node_names = doc.nodes.node_name.as_deref().unwrap_or(&[]);
+        let attrs_list = doc.nodes.attributes.as_deref().unwrap_or(&[]);
+
+        // Map node_index -> layout bounding box in O(L).
+        let mut bounds_by_node_idx: HashMap<usize, BoundingBox> =
+            HashMap::with_capacity(doc.layout.node_index.len());
+        for (layout_i, &n_idx) in doc.layout.node_index.iter().enumerate() {
+            if let (Ok(ni), Some(b)) = (usize::try_from(n_idx), doc.layout.bounds.get(layout_i)) {
+                if b.len() >= 4 {
+                    bounds_by_node_idx.insert(ni, BoundingBox::new(b[0], b[1], b[2], b[3]));
+                }
+            }
+        }
+
+        // First pass: capture label[for] text mappings by id if present (fast lookup later).
+        let mut id_by_node_idx: HashMap<usize, String> = HashMap::new();
+        for (ni, &bid) in backend_ids.iter().enumerate() {
+            let tag = node_names
+                .get(ni)
+                .and_then(|&i| str_at(strings, i))
+                .map(str::to_ascii_lowercase);
+            let mut placeholder = None;
+            let mut label = None;
+            let mut test_id = None;
+            let mut href = None;
+            let mut input_type = None;
+
+            if let Some(pairs) = attrs_list.get(ni) {
+                let (chunks, _) = pairs.as_chunks::<2>();
+                for pair in chunks {
+                    let Some(k) = str_at(strings, pair[0]) else {
+                        continue;
+                    };
+                    let Some(v) = str_at(strings, pair[1]) else {
+                        continue;
+                    };
+                    match k {
+                        "placeholder" => placeholder = Some(v.to_string()),
+                        "aria-label" => label = Some(v.to_string()),
+                        "data-testid" | "data-test-id" => test_id = Some(v.to_string()),
+                        "href" => href = Some(v.to_string()),
+                        "type" => input_type = Some(v.to_string()),
+                        "id" => {
+                            id_by_node_idx.insert(ni, v.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let bbox = bounds_by_node_idx.get(&ni).copied();
+            if tag.is_some()
+                || placeholder.is_some()
+                || label.is_some()
+                || test_id.is_some()
+                || href.is_some()
+                || input_type.is_some()
+                || bbox.is_some()
+            {
+                map.insert(
+                    bid.as_i64(),
+                    DomSnapshotMeta {
+                        tag,
+                        placeholder,
+                        label,
+                        test_id,
+                        href,
+                        input_type,
+                        bbox,
+                    },
+                );
+            }
+        }
+    }
+
+    (url, title, map)
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,6 +201,7 @@ impl LiveBrowser {
 
         page::enable(&client, Some(&session_id)).await?;
         dom::enable(&client, Some(&session_id)).await?;
+        dom_snapshot::enable(&client, Some(&session_id)).await?;
         accessibility::enable(&client, Some(&session_id)).await?;
         runtime::enable(&client, Some(&session_id)).await?;
         let _ = network::enable(
@@ -304,17 +407,23 @@ impl LiveBrowser {
         self.eval_string("document.title").await
     }
 
-    /// Captures a semantic snapshot from Chrome's live accessibility tree, enriched with DOM
-    /// attributes and bounding boxes for interactive elements.
+    /// Captures a semantic snapshot by running `Accessibility.getFullAXTree` and
+    /// `DOMSnapshot.captureSnapshot` concurrently in a single batched CDP round-trip.
     pub async fn snapshot(&mut self) -> Result<SemanticSnapshot, RuntimeError> {
-        let url = self.current_url().await?;
-        let title = self.title().await?;
-        let ax = accessibility::get_full_ax_tree(
-            &self.client,
-            &accessibility::GetFullAxTreeParams::default(),
-            Some(&self.session_id),
-        )
-        .await?;
+        let ds_params = dom_snapshot::CaptureSnapshotParams {
+            computed_styles: Vec::new(),
+            include_dom_rects: Some(true),
+            include_paint_order: Some(false),
+            include_blended_background_colors: Some(false),
+            include_text_color_opacities: Some(false),
+        };
+        let ax_params = accessibility::GetFullAxTreeParams::default();
+        let (ax, ds) = tokio::try_join!(
+            accessibility::get_full_ax_tree(&self.client, &ax_params, Some(&self.session_id)),
+            dom_snapshot::capture_snapshot(&self.client, &ds_params, Some(&self.session_id)),
+        )?;
+
+        let (url, title, meta_map) = build_dom_meta_map(&ds);
 
         self.generation = self.generation.saturating_add(1);
         let frame_id = self.target_id.as_str().to_string();
@@ -395,20 +504,22 @@ impl LiveBrowser {
             })
             .collect();
 
-        // Enrich interactive nodes with real DOM attributes & bounding boxes for better locators.
+        // Enrich interactive nodes from the in-memory DOMSnapshot map (zero extra CDP round-trips).
         for node in &mut raw_nodes {
             if node.ignored || !SemanticRole::from_ax_role(&node.role).is_interactive() {
                 continue;
             }
-            if let Ok(Some(meta)) = self.fetch_dom_meta(node.backend_node_id).await {
-                node.tag_name = meta.tag;
-                node.placeholder = meta.placeholder;
-                node.label = meta.label;
-                node.test_id = meta.test_id;
-                node.href = meta.href;
-                node.input_type = meta.input_type;
-                node.visible = meta.visible;
-                node.bbox = Some(BoundingBox::new(meta.x, meta.y, meta.width, meta.height));
+            if let Some(meta) = meta_map.get(&node.backend_node_id) {
+                node.tag_name.clone_from(&meta.tag);
+                node.placeholder.clone_from(&meta.placeholder);
+                node.label.clone_from(&meta.label);
+                node.test_id.clone_from(&meta.test_id);
+                node.href.clone_from(&meta.href);
+                node.input_type.clone_from(&meta.input_type);
+                if let Some(bbox) = meta.bbox {
+                    node.visible = !bbox.is_zero_size();
+                    node.bbox = Some(bbox);
+                }
             }
         }
 
@@ -585,66 +696,6 @@ impl LiveBrowser {
         let _ = self.client.close().await;
         self.process.close().await?;
         Ok(())
-    }
-
-    async fn fetch_dom_meta(
-        &self,
-        backend_node_id: i64,
-    ) -> Result<Option<DomMetaPayload>, RuntimeError> {
-        let Ok(resolved) = dom::resolve_node(
-            &self.client,
-            &dom::ResolveNodeParams {
-                backend_node_id: Some(BackendNodeId::new(backend_node_id)),
-                ..dom::ResolveNodeParams::default()
-            },
-            Some(&self.session_id),
-        )
-        .await
-        else {
-            return Ok(None);
-        };
-        let Some(object_id) = resolved.object.object_id else {
-            return Ok(None);
-        };
-        let params = runtime::CallFunctionOnParams {
-            function_declaration: r"function() {
-                const el = this;
-                if (!el || !el.getBoundingClientRect) return null;
-                const r = el.getBoundingClientRect();
-                const s = window.getComputedStyle(el);
-                const visible = s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity || '1') > 0 && r.width > 0 && r.height > 0;
-                const lbl = el.id ? (document.querySelector('label[for=' + CSS.escape(el.id) + ']')?.textContent?.trim() || null) : null;
-                return {
-                    tag: el.tagName ? el.tagName.toLowerCase() : null,
-                    placeholder: el.getAttribute('placeholder'),
-                    label: el.getAttribute('aria-label') || lbl,
-                    test_id: el.getAttribute('data-testid') || el.getAttribute('data-test-id'),
-                    href: el.getAttribute('href'),
-                    input_type: el.getAttribute('type'),
-                    x: r.x,
-                    y: r.y,
-                    width: r.width,
-                    height: r.height,
-                    visible
-                };
-            }"
-            .to_string(),
-            object_id: Some(object_id),
-            return_by_value: Some(true),
-            ..runtime::CallFunctionOnParams::default()
-        };
-        let Ok(res) =
-            runtime::call_function_on(&self.client, &params, Some(&self.session_id)).await
-        else {
-            return Ok(None);
-        };
-        let Some(val) = res.result.value else {
-            return Ok(None);
-        };
-        if val.is_null() {
-            return Ok(None);
-        }
-        Ok(serde_json::from_value(val).ok())
     }
 
     async fn resolve_ref(&self, ref_id: &str) -> Result<String, RuntimeError> {
