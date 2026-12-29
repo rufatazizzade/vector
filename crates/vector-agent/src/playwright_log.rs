@@ -38,6 +38,14 @@ pub fn parse_playwright_failures(output: &str) -> Vec<ParsedFailure> {
             current_line = line_no;
         }
 
+        if let Some(frame_line) = extract_code_frame_line(line) {
+            current_line = frame_line;
+        } else if is_code_frame_context_line(line) {
+            // Skip surrounding passing source lines shown in Playwright error frames
+            // (e.g. `   6 |   await page.getByLabel('Work email').fill(...);`).
+            continue;
+        }
+
         if let Some((locator, raw)) = extract_locator_from_line(line) {
             let duplicate = results.iter().any(|f: &ParsedFailure| {
                 f.raw_expression == raw && f.broken.file_path == current_file
@@ -54,6 +62,31 @@ pub fn parse_playwright_failures(output: &str) -> Vec<ParsedFailure> {
     }
 
     results
+}
+
+/// Returns the line number when `line` is the highlighted failing line (`>  7 | ...`)
+/// of a Playwright code frame.
+fn extract_code_frame_line(line: &str) -> Option<usize> {
+    let after_marker = line.trim_start().strip_prefix('>')?;
+    let (num_part, _) = after_marker.split_once('|')?;
+    let num_str = num_part.trim();
+    if num_str.is_empty() || !num_str.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    num_str.parse::<usize>().ok()
+}
+
+/// Returns `true` for non-failing Playwright code-frame context lines (`   6 | ...`).
+fn is_code_frame_context_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('>') {
+        return false;
+    }
+    let Some((prefix, _)) = trimmed.split_once('|') else {
+        return false;
+    };
+    let num_str = prefix.trim();
+    !num_str.is_empty() && num_str.chars().all(|c| c.is_ascii_digit())
 }
 
 fn find_first_spec_location(output: &str) -> Option<(String, usize)> {
@@ -245,6 +278,41 @@ mod tests {
             failures[2].broken.locator,
             PlaywrightLocator::Css {
                 selector: "#legacy-btn".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn ignores_non_failing_code_frame_context_lines() {
+        let log = r"
+  1) tests/checkout.spec.ts:3:1 › checkout flow ────────────────────────────────────────────────────
+
+    Test timeout of 15000ms exceeded.
+
+    Error: locator.click: Test timeout of 15000ms exceeded.
+    Call log:
+      - waiting for getByRole('button', { name: 'Continue to payment' })
+
+
+       5 |
+       6 |   await page.getByLabel('Work email').fill('alex@acme.dev');
+    >  7 |   await page.getByRole('button', { name: 'Continue to payment' }).click();
+         |                                                                   ^
+       8 |
+       9 |   await expect(page.getByRole('status')).toContainText('Order confirmed');
+      10 | });
+        at /home/runner/work/vector-heal-demo/vector-heal-demo/tests/checkout.spec.ts:7:67
+        ";
+
+        let failures = parse_playwright_failures(log);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].broken.file_path, "tests/checkout.spec.ts");
+        assert_eq!(
+            failures[0].broken.locator,
+            PlaywrightLocator::Role {
+                role: "button".to_string(),
+                name: Some("Continue to payment".to_string()),
+                exact: false,
             }
         );
     }
