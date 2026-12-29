@@ -129,7 +129,7 @@ pub fn synthesize_locators(node: &SemanticNode) -> Vec<PlaywrightLocator> {
         locators.push(PlaywrightLocator::Role {
             role: node.role.as_str().to_string(),
             name: Some(trimmed_name.to_string()),
-            exact: true,
+            exact: trimmed_name.len() <= 40,
         });
     }
 

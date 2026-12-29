@@ -242,6 +242,7 @@ import {{ test, expect }} from '@playwright/test';
 test('completes checkout flow', async ({{ page }}) => {{
   await page.goto('https://shop.example.com/cart');
   await page.getByRole('button', {{ name: 'Proceed to Checkout', exact: true }}).click();
+  await expect(page).toHaveURL(/https:\\/\\/shop\\.example\\.com\\/checkout/);
   await page.getByLabel('Email', {{ exact: true }}).fill('buyer@example.com');
   await page.getByPlaceholder('Card last 4', {{ exact: true }}).clear();
   await page.getByPlaceholder('Card last 4', {{ exact: true }}).pressSequentially('4242');
@@ -251,6 +252,7 @@ test('completes checkout flow', async ({{ page }}) => {{
   await page.mouse.wheel(0, 450);
   // NOTE: Step 8 was healed using fallback_locator:1 (original error: strict mode violation on line 1)
   await page.getByRole('button', {{ name: 'Place Order', exact: true }}).click();
+  await expect(page).toHaveURL(/https:\\/\\/shop\\.example\\.com\\/confirmation/);
   await page.keyboard.press('Escape');
   await expect(page).toHaveURL(/\\/confirmation\\?ok=1/);
   await expect(page.getByText('Thank you for your order!')).toBeVisible();

@@ -128,6 +128,21 @@ fn compile_operation(
                     );
                 }
             }
+            if !step.url_before.is_empty()
+                && !step.url_after.is_empty()
+                && step.url_before != step.url_after
+            {
+                let expect_fn = if options.use_soft_assertions {
+                    "expect.soft"
+                } else {
+                    "expect"
+                };
+                let _ = writeln!(
+                    out,
+                    "  await {expect_fn}(page).toHaveURL(/{}/);",
+                    escape_ts_regex(&step.url_after)
+                );
+            }
         }
         TraceOperation::Fill { value } => {
             let loc = require_locator(step, index, "fill", options.prefer_testid)?;

@@ -259,6 +259,29 @@ impl SnapshotBuilder {
             });
         }
 
+        // Prune redundant static text nodes already contained inside interactive/heading names.
+        let container_names: Vec<String> = nodes
+            .iter()
+            .filter(|n| n.role != SemanticRole::Text && !n.name.is_empty())
+            .map(|n| n.name.to_lowercase())
+            .collect();
+        let before_dedup = nodes.len();
+        nodes.retain(|n| {
+            if n.role != SemanticRole::Text || n.name.is_empty() {
+                return true;
+            }
+            let lower = n.name.to_lowercase();
+            !container_names.iter().any(|c| c.contains(&lower))
+        });
+        if nodes.len() != before_dedup {
+            ref_map.clear();
+            for (idx, node) in nodes.iter_mut().enumerate() {
+                let ref_id = ElementRef::from_index(idx + 1);
+                ref_map.insert(ref_id.clone(), node.target.clone());
+                node.ref_id = ref_id;
+            }
+        }
+
         SemanticSnapshot {
             url: self.url,
             title: self.title,
