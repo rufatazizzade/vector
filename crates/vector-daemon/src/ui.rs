@@ -21,6 +21,28 @@ struct OpenPayload {
     url: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct ClickPayload {
+    r#ref: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct FillPayload {
+    r#ref: String,
+    value: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TracePayload {
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompilePayload {
+    trace: String,
+    out: String,
+}
+
 /// Build the Axum [`Router`] serving the embedded Vector Web UI and JSON API endpoints.
 pub fn ui_router(state: Arc<Mutex<DaemonState>>) -> Router {
     Router::new()
@@ -28,6 +50,10 @@ pub fn ui_router(state: Arc<Mutex<DaemonState>>) -> Router {
         .route("/api/status", get(api_status))
         .route("/api/snapshot", get(api_snapshot))
         .route("/api/open", post(api_open))
+        .route("/api/click", post(api_click))
+        .route("/api/fill", post(api_fill))
+        .route("/api/trace", post(api_trace))
+        .route("/api/compile", post(api_compile))
         .with_state(state)
 }
 
@@ -86,6 +112,66 @@ async fn api_open(
     let response = handle_request_async(
         &mut guard,
         DaemonRequest::new(DaemonCommand::Open { url: payload.url }),
+    )
+    .await;
+    Json(response)
+}
+
+async fn api_click(
+    State(state): State<SharedState>,
+    Json(payload): Json<ClickPayload>,
+) -> Json<DaemonResponse> {
+    let mut guard = state.lock().await;
+    let response = handle_request_async(
+        &mut guard,
+        DaemonRequest::new(DaemonCommand::Click {
+            r#ref: payload.r#ref,
+        }),
+    )
+    .await;
+    Json(response)
+}
+
+async fn api_fill(
+    State(state): State<SharedState>,
+    Json(payload): Json<FillPayload>,
+) -> Json<DaemonResponse> {
+    let mut guard = state.lock().await;
+    let response = handle_request_async(
+        &mut guard,
+        DaemonRequest::new(DaemonCommand::Fill {
+            r#ref: payload.r#ref,
+            value: payload.value,
+        }),
+    )
+    .await;
+    Json(response)
+}
+
+async fn api_trace(
+    State(state): State<SharedState>,
+    Json(payload): Json<TracePayload>,
+) -> Json<DaemonResponse> {
+    let mut guard = state.lock().await;
+    let response = handle_request_async(
+        &mut guard,
+        DaemonRequest::new(DaemonCommand::Trace { path: payload.path }),
+    )
+    .await;
+    Json(response)
+}
+
+async fn api_compile(
+    State(state): State<SharedState>,
+    Json(payload): Json<CompilePayload>,
+) -> Json<DaemonResponse> {
+    let mut guard = state.lock().await;
+    let response = handle_request_async(
+        &mut guard,
+        DaemonRequest::new(DaemonCommand::Compile {
+            trace: payload.trace,
+            out: payload.out,
+        }),
     )
     .await;
     Json(response)

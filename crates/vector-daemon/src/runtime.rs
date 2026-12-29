@@ -8,10 +8,14 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use thiserror::Error;
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 use tracing::{debug, info};
 use vector_action::{ActionBackend, ActionError, ActionKind, ElementProbe, FailedRequest};
-use vector_browser::{BrowserError, BrowserProcess, LaunchConfig};
-use vector_cdp::domains::{accessibility, dom, page, runtime, target};
+use vector_browser::{
+    BrowserError, BrowserProcess, ConsoleEntry, ConsoleLevel, LaunchConfig, NetworkEntry,
+    PageException, TelemetryBuffer, TelemetrySnapshot,
+};
+use vector_cdp::domains::{accessibility, dom, network, page, runtime, target};
 use vector_cdp::{BackendNodeId, CdpClient, CdpError, SessionId, TargetId};
 use vector_dom::{
     format_snapshot, BoundingBox, ElementRef, NodeState, RawNodeInput, SemanticRole,
@@ -75,6 +79,9 @@ pub struct LiveBrowser {
     session_id: SessionId,
     generation: u64,
     last_snapshot: Option<SemanticSnapshot>,
+    telemetry: Arc<Mutex<TelemetryBuffer>>,
+    telemetry_cursor: u64,
+    telemetry_task: Option<JoinHandle<()>>,
 }
 
 impl LiveBrowser {
@@ -94,6 +101,139 @@ impl LiveBrowser {
         dom::enable(&client, Some(&session_id)).await?;
         accessibility::enable(&client, Some(&session_id)).await?;
         runtime::enable(&client, Some(&session_id)).await?;
+        let _ = network::enable(
+            &client,
+            &network::EnableParams::default(),
+            Some(&session_id),
+        )
+        .await;
+
+        let telemetry = Arc::new(Mutex::new(TelemetryBuffer::default()));
+        let telemetry_bg = Arc::clone(&telemetry);
+        let mut events = client.subscribe_events();
+        let watched_session = session_id.clone();
+        let telemetry_task = tokio::spawn(async move {
+            while let Ok(evt) = events.recv().await {
+                if evt.session_id.as_ref() != Some(&watched_session) {
+                    continue;
+                }
+                let params = evt.params;
+                let now_ms = u64::try_from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis()),
+                )
+                .unwrap_or(u64::MAX);
+                let mut buf = telemetry_bg.lock().await;
+                match evt.method.as_str() {
+                    "Runtime.consoleAPICalled" => {
+                        let level_str =
+                            params.get("type").and_then(|v| v.as_str()).unwrap_or("log");
+                        let level = match level_str {
+                            "error" | "assert" => ConsoleLevel::Error,
+                            "warning" | "warn" => ConsoleLevel::Warn,
+                            "info" => ConsoleLevel::Info,
+                            "debug" => ConsoleLevel::Debug,
+                            _ => ConsoleLevel::Log,
+                        };
+                        let text = params
+                            .get("args")
+                            .and_then(|v| v.as_array())
+                            .map_or_default(|args| {
+                                args.iter()
+                                    .filter_map(|a| {
+                                        a.get("value").and_then(|v| v.as_str()).or_else(|| {
+                                            a.get("description").and_then(|v| v.as_str())
+                                        })
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            });
+                        buf.push_console(ConsoleEntry {
+                            seq: 0,
+                            timestamp_ms: now_ms,
+                            level,
+                            text,
+                            url: None,
+                            line: None,
+                        });
+                    }
+                    "Runtime.exceptionThrown" => {
+                        let msg = params
+                            .get("exceptionDetails")
+                            .and_then(|d| d.get("text"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("uncaught exception")
+                            .to_string();
+                        buf.push_exception(PageException {
+                            seq: 0,
+                            timestamp_ms: now_ms,
+                            message: msg,
+                            stack: None,
+                            url: None,
+                            line: None,
+                            column: None,
+                        });
+                    }
+                    "Network.responseReceived" => {
+                        if let Some(resp) = params.get("response") {
+                            let status = resp
+                                .get("status")
+                                .and_then(serde_json::Value::as_u64)
+                                .and_then(|s| u16::try_from(s).ok());
+                            if status.is_some_and(|s| s >= 400) {
+                                let req_id = params
+                                    .get("requestId")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .to_string();
+                                let url = resp
+                                    .get("url")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .to_string();
+                                buf.push_network(NetworkEntry {
+                                    seq: 0,
+                                    timestamp_ms: now_ms,
+                                    request_id: req_id,
+                                    method: "GET".to_string(),
+                                    url,
+                                    status,
+                                    resource_type: None,
+                                    duration_ms: None,
+                                    failed: true,
+                                    error_text: None,
+                                });
+                            }
+                        }
+                    }
+                    "Network.loadingFailed" => {
+                        let req_id = params
+                            .get("requestId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let err = params
+                            .get("errorText")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        buf.push_network(NetworkEntry {
+                            seq: 0,
+                            timestamp_ms: now_ms,
+                            request_id: req_id,
+                            method: "GET".to_string(),
+                            url: String::new(),
+                            status: None,
+                            resource_type: None,
+                            duration_ms: None,
+                            failed: true,
+                            error_text: err,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        });
 
         Ok(Self {
             process,
@@ -102,7 +242,18 @@ impl LiveBrowser {
             session_id,
             generation: 0,
             last_snapshot: None,
+            telemetry,
+            telemetry_cursor: 0,
+            telemetry_task: Some(telemetry_task),
         })
+    }
+
+    /// Drains console, exception, and failed network telemetry recorded since the last drain.
+    pub async fn drain_telemetry(&mut self) -> TelemetrySnapshot {
+        let mut buf = self.telemetry.lock().await;
+        let snap = buf.drain_since(self.telemetry_cursor);
+        self.telemetry_cursor = snap.next_seq;
+        snap
     }
 
     /// Launches Chromium with default headless configuration.
@@ -427,6 +578,9 @@ impl LiveBrowser {
 
     /// Gracefully closes the target, CDP connection, and Chromium process.
     pub async fn close(mut self) -> Result<(), RuntimeError> {
+        if let Some(handle) = self.telemetry_task.take() {
+            handle.abort();
+        }
         let _ = target::close_target(&self.client, &self.target_id).await;
         let _ = self.client.close().await;
         self.process.close().await?;
@@ -604,10 +758,31 @@ impl ActionBackend for CdpActionBackend {
     }
 
     async fn drain_console_errors(&self) -> Result<Vec<String>, ActionError> {
-        Ok(Vec::new())
+        let snap = self.browser.lock().await.drain_telemetry().await;
+        let mut errors: Vec<String> = snap
+            .console
+            .into_iter()
+            .filter(|c| c.level == ConsoleLevel::Error)
+            .map(|c| c.text)
+            .collect();
+        errors.extend(snap.exceptions.into_iter().map(|e| e.message));
+        Ok(errors)
     }
 
     async fn drain_failed_requests(&self) -> Result<Vec<FailedRequest>, ActionError> {
-        Ok(Vec::new())
+        let snap = self.browser.lock().await.drain_telemetry().await;
+        Ok(snap
+            .network
+            .into_iter()
+            .filter(|n| n.failed || n.status.is_some_and(|s| s >= 400))
+            .map(|n| FailedRequest {
+                method: Some(n.method),
+                url: n.url,
+                status: n.status,
+                reason: n
+                    .error_text
+                    .unwrap_or_else(|| "http error or failed request".to_string()),
+            })
+            .collect())
     }
 }

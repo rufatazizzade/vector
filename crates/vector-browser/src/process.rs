@@ -69,11 +69,16 @@ impl BrowserProcess {
 
         let mut args = config.build_args();
         let temp_profile_dir = if config.user_data_dir.is_none() {
+            static PROFILE_COUNTER: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let seq = PROFILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
-            let dir =
-                std::env::temp_dir().join(format!("vector-chrome-{}-{stamp}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!(
+                "vector-chrome-{}-{seq}-{stamp}",
+                std::process::id()
+            ));
             std::fs::create_dir_all(&dir).map_err(BrowserError::Io)?;
             let insert_at = args.len().saturating_sub(1);
             args.insert(insert_at, format!("--user-data-dir={}", dir.display()));

@@ -65,7 +65,6 @@ url = "2.5"
 async-trait = "0.1"
 which = "7.0"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-base64 = "0.22"
 
 vector-cdp = { path = "crates/vector-cdp" }
 vector-browser = { path = "crates/vector-browser" }

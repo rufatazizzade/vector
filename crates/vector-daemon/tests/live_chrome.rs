@@ -282,3 +282,80 @@ async fn live_chrome_auth_cookie_flow() -> Result<(), Box<dyn std::error::Error>
     fixtures.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires local Chrome/Chromium; run with cargo test -p vector-daemon --test live_chrome -- --ignored"]
+async fn live_chrome_trace_to_playwright_spec() -> Result<(), Box<dyn std::error::Error>> {
+    use vector_compile::{compile_trace, CompileOptions};
+    use vector_dom::synthesize_locators;
+    use vector_trace::{StepOutcome, TraceDocument, TraceHeader, TraceOperation, TraceStep};
+
+    let fixtures = FixtureServer::start().await?;
+    let mut browser = LiveBrowser::launch_headless().await?;
+    let url = fixtures.url("/checkout");
+    let mut doc = TraceDocument::new(TraceHeader::new("checkout-e2e").with_start_url(&url));
+
+    browser.navigate(&url).await?;
+    doc.push_step(TraceStep::new(
+        0,
+        TraceOperation::Navigate { url: url.clone() },
+        "",
+        &url,
+        StepOutcome::Passed,
+    ));
+
+    let snap = browser.snapshot().await?;
+    let email_node = snap
+        .nodes
+        .iter()
+        .find(|n| matches!(n.role, SemanticRole::Textbox | SemanticRole::Searchbox))
+        .ok_or("expected email textbox")?;
+    let email_ref = email_node.ref_id.to_string();
+    let email_locators = synthesize_locators(email_node);
+    browser.fill(&email_ref, "alex@company.com").await?;
+    doc.push_step(
+        TraceStep::new(
+            1,
+            TraceOperation::Fill {
+                value: "alex@company.com".to_string(),
+            },
+            &url,
+            &url,
+            StepOutcome::Passed,
+        )
+        .with_target_ref(email_ref)
+        .with_locators(email_locators),
+    );
+
+    let after_fill = browser.snapshot().await?;
+    let btn_node = after_fill
+        .nodes
+        .iter()
+        .find(|n| n.role == SemanticRole::Button && n.state.enabled)
+        .ok_or("expected enabled submit button")?;
+    let btn_ref = btn_node.ref_id.to_string();
+    let btn_locators = synthesize_locators(btn_node);
+    browser.click(&btn_ref).await?;
+    doc.push_step(
+        TraceStep::new(
+            2,
+            TraceOperation::Click { button: None },
+            &url,
+            &url,
+            StepOutcome::Passed,
+        )
+        .with_target_ref(btn_ref)
+        .with_locators(btn_locators),
+    );
+
+    let spec = compile_trace(&doc, &CompileOptions::default())?;
+    assert!(spec.contains("import { test, expect } from '@playwright/test';"));
+    assert!(spec.contains("page.goto("));
+    assert!(spec.contains("alex@company.com"));
+    assert!(spec.contains(".click()"));
+
+    let _telemetry = browser.drain_telemetry().await;
+    browser.close().await?;
+    fixtures.shutdown().await?;
+    Ok(())
+}
