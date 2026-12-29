@@ -69,6 +69,19 @@ vector heal https://app.example.com --from-log playwright.log --apply
 vector mcp
 ```
 
+## MCP Setup (Claude Code / Cursor / Desktop)
+
+```json
+{
+  "mcpServers": {
+    "vector": {
+      "command": "vector",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
 ## Verification
 
 ```bash
