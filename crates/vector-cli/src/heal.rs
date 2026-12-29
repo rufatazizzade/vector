@@ -3,7 +3,7 @@
 use anyhow::{bail, Result};
 use vector_agent::{heal_locator, parse_playwright_failures, BrokenLocator};
 use vector_browser::LaunchConfig;
-use vector_daemon::LiveBrowser;
+use vector_daemon::{LiveBrowser, StorageState};
 use vector_dom::PlaywrightLocator;
 
 /// Options for `vector heal`.
@@ -21,6 +21,7 @@ pub struct HealOptions {
     pub selector: Option<String>,
     pub min_score: f64,
     pub headful: bool,
+    pub storage_state: Option<String>,
 }
 
 /// Navigates to `opts.url`, snapshots the live DOM, and prints unified diff patches
@@ -65,6 +66,11 @@ pub async fn run_heal(opts: HealOptions) -> Result<()> {
         ..LaunchConfig::default()
     })
     .await?;
+
+    if let Some(state_path) = &opts.storage_state {
+        let state = StorageState::load_from_file(state_path).await?;
+        browser.import_storage_state(&state).await?;
+    }
 
     browser.navigate(&opts.url).await?;
     let snapshot = browser.snapshot().await?;

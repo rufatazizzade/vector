@@ -143,6 +143,9 @@ enum Commands {
         /// Run Chrome visibly instead of headless.
         #[arg(long)]
         headful: bool,
+        /// Optional Playwright `storageState.json` file for authenticated routes.
+        #[arg(long)]
+        storage_state: Option<String>,
     },
     /// Serve the calm paper-light Vector local Web UI.
     Ui {
@@ -270,6 +273,7 @@ async fn main() -> Result<()> {
             selector,
             min_score,
             headful,
+            storage_state,
         } => {
             heal::run_heal(heal::HealOptions {
                 url,
@@ -284,6 +288,7 @@ async fn main() -> Result<()> {
                 selector,
                 min_score,
                 headful,
+                storage_state,
             })
             .await?;
         }
