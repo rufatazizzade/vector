@@ -1332,6 +1332,77 @@ pub mod network {
             .await?;
         Ok(())
     }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct Cookie {
+        pub name: String,
+        pub value: String,
+        pub domain: String,
+        pub path: String,
+        #[serde(default)]
+        pub expires: f64,
+        #[serde(default)]
+        pub http_only: bool,
+        #[serde(default)]
+        pub secure: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub same_site: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct CookieParam {
+        pub name: String,
+        pub value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub domain: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub expires: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub http_only: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub secure: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub same_site: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct GetAllCookiesResult {
+        #[serde(default)]
+        pub cookies: Vec<Cookie>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct SetCookiesParams {
+        pub cookies: Vec<CookieParam>,
+    }
+
+    pub async fn get_all_cookies(
+        client: &CdpClient,
+        session_id: Option<&SessionId>,
+    ) -> CdpResult<Vec<Cookie>> {
+        let res: GetAllCookiesResult = client
+            .send_no_params("Network.getAllCookies", session_id)
+            .await?;
+        Ok(res.cookies)
+    }
+
+    pub async fn set_cookies(
+        client: &CdpClient,
+        cookies: Vec<CookieParam>,
+        session_id: Option<&SessionId>,
+    ) -> CdpResult<()> {
+        let params = SetCookiesParams { cookies };
+        let _: Value = client
+            .send("Network.setCookies", &params, session_id)
+            .await?;
+        Ok(())
+    }
 }
 
 /// Emulation domain types and helpers (`Emulation.*`).

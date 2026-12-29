@@ -41,6 +41,9 @@ pub enum RuntimeError {
     /// JavaScript evaluation returned an exception.
     #[error("javascript error: {0}")]
     JavaScript(String),
+    /// Failed to load, parse, or write Playwright `storageState.json`.
+    #[error("storage state error: {0}")]
+    StorageState(String),
 }
 
 struct DomSnapshotMeta {
@@ -685,6 +688,62 @@ impl LiveBrowser {
             .value
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_default())
+    }
+
+    /// Imports cookies (and `localStorage` for the current origin if matched)
+    /// from a Playwright-compatible [`crate::StorageState`].
+    pub async fn import_storage_state(
+        &self,
+        state: &crate::StorageState,
+    ) -> Result<(), RuntimeError> {
+        if !state.cookies.is_empty() {
+            let params: Vec<network::CookieParam> = state
+                .cookies
+                .iter()
+                .map(crate::StorageCookie::to_cookie_param)
+                .collect();
+            network::set_cookies(&self.client, params, Some(&self.session_id)).await?;
+        }
+        if !state.origins.is_empty() {
+            let current_origin = self.eval_string("window.location.origin").await?;
+            if let Some(origin_data) = state.origins.iter().find(|o| o.origin == current_origin) {
+                for entry in &origin_data.local_storage {
+                    let k = serde_json::to_string(&entry.name).unwrap_or_default();
+                    let v = serde_json::to_string(&entry.value).unwrap_or_default();
+                    let expr = format!("localStorage.setItem({k}, {v}); 'ok'");
+                    let _ = self.eval_string(&expr).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Exports all browser cookies and the current origin's `localStorage`
+    /// in Playwright-compatible [`crate::StorageState`] format.
+    pub async fn export_storage_state(&self) -> Result<crate::StorageState, RuntimeError> {
+        let cookies = network::get_all_cookies(&self.client, Some(&self.session_id))
+            .await?
+            .into_iter()
+            .map(crate::StorageCookie::from)
+            .collect();
+        let origin = self.eval_string("window.location.origin").await?;
+        let mut origins = Vec::new();
+        if origin != "null" && !origin.is_empty() {
+            let raw = self
+                .eval_string(
+                    "JSON.stringify(Object.keys(localStorage).map(k => ({ name: k, value: localStorage.getItem(k) ?? '' })))",
+                )
+                .await?;
+            let local_storage: Vec<crate::LocalStorageEntry> =
+                serde_json::from_str(&raw).unwrap_or_default();
+            if !local_storage.is_empty() {
+                origins.push(crate::OriginStorage {
+                    origin,
+                    local_storage,
+                });
+            }
+        }
+        Ok(crate::StorageState { cookies, origins })
     }
 
     /// Gracefully closes the target, CDP connection, and Chromium process.

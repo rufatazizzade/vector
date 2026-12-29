@@ -4,6 +4,7 @@ pub mod client;
 pub mod protocol;
 pub mod runtime;
 pub mod server;
+pub mod storage_state;
 pub mod ui;
 
 pub use client::DaemonClient;
@@ -13,3 +14,4 @@ pub use server::{
     handle_request, handle_request_async, run_live_server, run_server,
     run_server_with_default_state, DaemonError, DaemonState,
 };
+pub use storage_state::{LocalStorageEntry, OriginStorage, StorageCookie, StorageState};
