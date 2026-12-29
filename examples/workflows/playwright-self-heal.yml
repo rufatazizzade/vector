@@ -1,0 +1,51 @@
+name: Playwright Tests with Vector Self-Heal
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies & Playwright
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run Playwright tests
+        id: pw
+        continue-on-error: true
+        run: |
+          npx playwright test 2>&1 | tee playwright-output.log
+
+      - name: Self-heal broken locators with Vector
+        if: steps.pw.outcome == 'failure'
+        uses: rufatazizzade/vector@v0.2.0
+        with:
+          url: ${{ vars.PREVIEW_URL || 'http://127.0.0.1:3000' }}
+          log-file: playwright-output.log
+          apply: "true"
+          min-score: "0.35"
+
+      - name: Open PR with healed locators
+        if: steps.pw.outcome == 'failure'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          commit-message: "test: auto-heal drifted Playwright locators via Vector"
+          branch: vector/self-heal-${{ github.run_id }}
+          title: "Auto-heal broken Playwright locators (Vector)"
+          body: |
+            Playwright failed on this branch. Vector re-inspected the live preview URL and applied verified locator replacements from the failure log.
+
+            Please review the diff and confirm the tests pass.
