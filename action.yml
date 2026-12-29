@@ -1,0 +1,54 @@
+name: "Vector Self-Heal Playwright"
+description: "Automatically detect broken Playwright locators from CI logs, verify replacements against a live URL, and emit minimal unified diff patches."
+branding:
+  icon: "compass"
+  color: "blue"
+
+inputs:
+  url:
+    description: "Live preview or staging URL to inspect with headless Chrome"
+    required: true
+  log-file:
+    description: "Path to the failing Playwright CLI output log"
+    required: true
+  apply:
+    description: "Automatically apply verified locator replacements to the spec file on disk"
+    required: false
+    default: "false"
+  min-score:
+    description: "Minimum confidence score (0.0-1.0) required to accept a healed locator"
+    required: false
+    default: "0.25"
+  version:
+    description: "Vector release tag to install (e.g. v0.1.1)"
+    required: false
+    default: "latest"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install Vector CLI
+      shell: bash
+      run: |
+        REPO="rufatazizzade/vector"
+        if [ "${{ inputs.version }}" = "latest" ]; then
+          URL="https://github.com/${REPO}/releases/latest/download/vector-linux-x64.tar.gz"
+        else
+          URL="https://github.com/${REPO}/releases/download/${{ inputs.version }}/vector-linux-x64.tar.gz"
+        fi
+        curl -fsSL "$URL" -o /tmp/vector.tar.gz
+        tar -xzf /tmp/vector.tar.gz -C /tmp
+        chmod +x /tmp/vector-linux-x64
+        mv /tmp/vector-linux-x64 /usr/local/bin/vector
+
+    - name: Run vector heal
+      shell: bash
+      run: |
+        APPLY_FLAG=""
+        if [ "${{ inputs.apply }}" = "true" ]; then
+          APPLY_FLAG="--apply"
+        fi
+        vector heal "${{ inputs.url }}" \
+          --from-log "${{ inputs.log-file }}" \
+          --min-score "${{ inputs.min-score }}" \
+          $APPLY_FLAG

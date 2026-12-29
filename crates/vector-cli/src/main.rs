@@ -110,6 +110,12 @@ enum Commands {
     Heal {
         /// Page URL to inspect.
         url: String,
+        /// Optional Playwright CI failure log file to parse broken locators from.
+        #[arg(long)]
+        from_log: Option<String>,
+        /// Automatically apply verified replacements to spec files on disk.
+        #[arg(long)]
+        apply: bool,
         /// Source spec file path (for unified diff header).
         #[arg(long, default_value = "test.spec.ts")]
         file: String,
@@ -253,6 +259,8 @@ async fn main() -> Result<()> {
         }
         Commands::Heal {
             url,
+            from_log,
+            apply,
             file,
             line,
             role,
@@ -265,6 +273,8 @@ async fn main() -> Result<()> {
         } => {
             heal::run_heal(heal::HealOptions {
                 url,
+                from_log,
+                apply,
                 file,
                 line,
                 role,

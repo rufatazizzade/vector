@@ -1,7 +1,7 @@
 //! Self-healing command for broken Playwright locators (`vector heal`).
 
-use anyhow::Result;
-use vector_agent::{heal_locator, BrokenLocator};
+use anyhow::{bail, Result};
+use vector_agent::{heal_locator, parse_playwright_failures, BrokenLocator};
 use vector_browser::LaunchConfig;
 use vector_daemon::LiveBrowser;
 use vector_dom::PlaywrightLocator;
@@ -10,6 +10,8 @@ use vector_dom::PlaywrightLocator;
 #[derive(Debug, Clone)]
 pub struct HealOptions {
     pub url: String,
+    pub from_log: Option<String>,
+    pub apply: bool,
     pub file: String,
     pub line: usize,
     pub role: Option<String>,
@@ -21,28 +23,43 @@ pub struct HealOptions {
     pub headful: bool,
 }
 
-/// Navigates to `opts.url`, snapshots the live DOM, and prints a unified diff patch
-/// for the best replacement Playwright locator.
+/// Navigates to `opts.url`, snapshots the live DOM, and prints unified diff patches
+/// for broken Playwright locators (from `--from-log` or explicit CLI flags).
 pub async fn run_heal(opts: HealOptions) -> Result<()> {
-    let locator = if let Some(test_id) = opts.test_id {
-        PlaywrightLocator::TestId { test_id }
-    } else if let Some(text) = opts.label {
-        PlaywrightLocator::Label { text, exact: false }
-    } else if let Some(role) = opts.role {
-        PlaywrightLocator::Role {
-            role,
-            name: opts.name,
-            exact: false,
+    let targets: Vec<(BrokenLocator, Option<String>)> = if let Some(log_path) = &opts.from_log {
+        let content = tokio::fs::read_to_string(log_path).await?;
+        let parsed = parse_playwright_failures(&content);
+        if parsed.is_empty() {
+            bail!("no recognizable Playwright locators found in {log_path}");
         }
-    } else if let Some(selector) = opts.selector {
-        PlaywrightLocator::Css { selector }
-    } else if let Some(text) = opts.name {
-        PlaywrightLocator::Text { text, exact: false }
+        parsed
+            .into_iter()
+            .map(|p| (p.broken, Some(p.raw_expression)))
+            .collect()
     } else {
-        anyhow::bail!("provide one of --role, --label, --test-id, --selector, or --name");
+        let locator = if let Some(test_id) = opts.test_id {
+            PlaywrightLocator::TestId { test_id }
+        } else if let Some(text) = opts.label {
+            PlaywrightLocator::Label { text, exact: false }
+        } else if let Some(role) = opts.role {
+            PlaywrightLocator::Role {
+                role,
+                name: opts.name,
+                exact: false,
+            }
+        } else if let Some(selector) = opts.selector {
+            PlaywrightLocator::Css { selector }
+        } else if let Some(text) = opts.name {
+            PlaywrightLocator::Text { text, exact: false }
+        } else {
+            bail!("provide --from-log or one of --role, --label, --test-id, --selector, --name");
+        };
+        vec![(
+            BrokenLocator::from_locator(&opts.file, opts.line, locator),
+            None,
+        )]
     };
 
-    let broken = BrokenLocator::from_locator(&opts.file, opts.line, locator);
     let mut browser = LiveBrowser::launch(LaunchConfig {
         headless: !opts.headful,
         ..LaunchConfig::default()
@@ -51,19 +68,57 @@ pub async fn run_heal(opts: HealOptions) -> Result<()> {
 
     browser.navigate(&opts.url).await?;
     let snapshot = browser.snapshot().await?;
-    let patch = heal_locator(&broken, &snapshot, opts.min_score)?;
     let _ = browser.close().await;
 
-    println!("{}", patch.unified_diff);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "original": patch.broken.original_ts,
-            "replacement": patch.proposal.replacement_ts,
-            "node_ref": patch.proposal.node_ref.as_str(),
-            "score": patch.proposal.score,
-            "reason": patch.proposal.reason,
-        }))?
-    );
+    let mut results = Vec::new();
+    for (broken, raw_expr) in targets {
+        match heal_locator(&broken, &snapshot, opts.min_score) {
+            Ok(patch) => {
+                println!("{}", patch.unified_diff);
+                let mut applied = false;
+                if opts.apply {
+                    let needle = raw_expr.as_deref().unwrap_or(&patch.broken.original_ts);
+                    let replacement = patch
+                        .proposal
+                        .replacement_ts
+                        .strip_prefix("page.")
+                        .unwrap_or(&patch.proposal.replacement_ts);
+                    let clean_needle = needle.strip_prefix("page.").unwrap_or(needle);
+                    if let Ok(source) = tokio::fs::read_to_string(&patch.broken.file_path).await {
+                        if source.contains(clean_needle) {
+                            let updated = source.replacen(clean_needle, replacement, 1);
+                            tokio::fs::write(&patch.broken.file_path, updated).await?;
+                            applied = true;
+                        }
+                    }
+                }
+                results.push(serde_json::json!({
+                    "file": patch.broken.file_path,
+                    "line": patch.broken.line,
+                    "original": patch.broken.original_ts,
+                    "replacement": patch.proposal.replacement_ts,
+                    "node_ref": patch.proposal.node_ref.as_str(),
+                    "score": patch.proposal.score,
+                    "reason": patch.proposal.reason,
+                    "applied": applied,
+                }));
+            }
+            Err(err) => {
+                eprintln!(
+                    "Could not heal {}:{} ({}): {err}",
+                    broken.file_path, broken.line, broken.original_ts
+                );
+            }
+        }
+    }
+
+    if results.is_empty() {
+        bail!(
+            "no locator could be healed above min_score {}",
+            opts.min_score
+        );
+    }
+
+    println!("{}", serde_json::to_string_pretty(&results)?);
     Ok(())
 }
