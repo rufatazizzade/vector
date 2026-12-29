@@ -1,5 +1,5 @@
 name: "Vector Self-Heal Playwright"
-description: "Automatically detect broken Playwright locators from CI logs, verify replacements against a live URL, and emit minimal unified diff patches."
+description: "Detect broken Playwright locators from CI logs, verify replacements on a live URL, and emit minimal diff patches."
 branding:
   icon: "navigation"
   color: "blue"
