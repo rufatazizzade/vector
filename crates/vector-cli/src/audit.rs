@@ -42,6 +42,7 @@ pub struct AuditOptions {
     pub crawl: bool,
     pub max_pages: usize,
     pub emit_regression: Option<String>,
+    pub screenshot_dir: Option<String>,
     pub headful: bool,
 }
 
@@ -106,7 +107,8 @@ pub async fn run_audit(opts: AuditOptions) -> Result<()> {
 
     let mut queue: VecDeque<String> = VecDeque::from([start_url.clone()]);
     let mut visited: HashSet<String> = HashSet::from([start_url]);
-    let mut findings = Vec::new();
+    let mut findings: Vec<AuditFinding> = Vec::new();
+    let mut screenshots: Vec<String> = Vec::new();
     let mut first_url = opts.url.clone();
     let mut first_title = String::new();
     let mut audited_routes: Vec<String> = Vec::new();
@@ -116,6 +118,10 @@ pub async fn run_audit(opts: AuditOptions) -> Result<()> {
         if pages_audited >= max_pages {
             break;
         }
+        let errors_before = findings
+            .iter()
+            .filter(|f| f.severity == AuditSeverity::Error)
+            .count();
         browser.navigate(&target_url).await?;
         if opts.settle_ms > 0 {
             tokio::time::sleep(Duration::from_millis(opts.settle_ms)).await;
@@ -223,6 +229,24 @@ pub async fn run_audit(opts: AuditOptions) -> Result<()> {
                 }
             }
         }
+
+        let errors_after = findings
+            .iter()
+            .filter(|f| f.severity == AuditSeverity::Error)
+            .count();
+        if errors_after > errors_before {
+            if let Some(dir) = &opts.screenshot_dir {
+                if let Ok(b64) = browser.capture_screenshot_base64().await {
+                    if let Ok(bytes) = decode_base64(&b64) {
+                        tokio::fs::create_dir_all(dir).await?;
+                        let path = std::path::Path::new(dir)
+                            .join(format!("audit-page-{pages_audited}.png"));
+                        tokio::fs::write(&path, bytes).await?;
+                        screenshots.push(path.display().to_string());
+                    }
+                }
+            }
+        }
     }
 
     let _ = browser.close().await;
@@ -235,7 +259,8 @@ pub async fn run_audit(opts: AuditOptions) -> Result<()> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let report = AuditReport::new(first_url, title_label, format!("{ts}"), findings);
+    let report = AuditReport::new(first_url, title_label, format!("{ts}"), findings)
+        .with_screenshots(screenshots);
 
     if let Some(spec_path) = &opts.emit_regression {
         let path = std::path::Path::new(spec_path);
@@ -259,4 +284,35 @@ pub async fn run_audit(opts: AuditOptions) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Minimal dependency-free base64 decoder for CDP `Page.captureScreenshot` payloads.
+fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    fn val(b: u8) -> Result<u8> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => bail!("invalid base64 byte: {b}"),
+        }
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    let (chunks, _) = clean.as_chunks::<4>();
+    for chunk in chunks {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
 }

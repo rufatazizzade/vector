@@ -54,6 +54,8 @@ pub struct AuditReport {
     pub timestamp_utc: String,
     pub summary: AuditSummary,
     pub findings: Vec<AuditFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screenshots: Vec<String>,
 }
 
 impl AuditReport {
@@ -82,7 +84,14 @@ impl AuditReport {
                 warnings,
             },
             findings,
+            screenshots: Vec::new(),
         }
+    }
+
+    /// Attaches captured screenshot file paths to the report.
+    pub fn with_screenshots(mut self, screenshots: Vec<String>) -> Self {
+        self.screenshots = screenshots;
+        self
     }
 
     /// Returns `true` when zero `Error`-severity findings were detected.
@@ -107,6 +116,12 @@ impl AuditReport {
             };
             let target = f.target.as_deref().map_or_default(|t| format!(" [{t}]"));
             out.push_str(&format!("  [{sev}] {:?}: {}{target}\n", f.kind, f.message));
+        }
+        if !self.screenshots.is_empty() {
+            out.push_str("Screenshots:\n");
+            for path in &self.screenshots {
+                out.push_str(&format!("  - {path}\n"));
+            }
         }
         out
     }
@@ -133,6 +148,12 @@ impl AuditReport {
                 "| {sev} | `{:?}` | {msg} | `{target}` |\n",
                 f.kind
             ));
+        }
+        if !self.screenshots.is_empty() {
+            out.push_str("\n## Error Screenshots\n");
+            for path in &self.screenshots {
+                out.push_str(&format!("\n- `{path}`\n"));
+            }
         }
         out
     }

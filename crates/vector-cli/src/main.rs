@@ -176,6 +176,9 @@ enum Commands {
         /// Write a Playwright regression `.spec.ts` covering all audited routes.
         #[arg(long)]
         emit_regression: Option<String>,
+        /// Save PNG screenshots to this directory for any page with error-level findings.
+        #[arg(long)]
+        screenshot_dir: Option<String>,
         /// Run Chrome visibly instead of headless.
         #[arg(long)]
         headful: bool,
@@ -336,6 +339,7 @@ async fn main() -> Result<()> {
             crawl,
             max_pages,
             emit_regression,
+            screenshot_dir,
             headful,
         } => {
             let format = audit::AuditFormat::parse(&format)?;
@@ -348,6 +352,7 @@ async fn main() -> Result<()> {
                 crawl,
                 max_pages,
                 emit_regression,
+                screenshot_dir,
                 headful,
             })
             .await?;
