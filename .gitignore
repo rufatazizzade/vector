@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+.DS_Store
+.env
+*.jsonl
+*.png
+test-results/
+playwright-report/
+node_modules/
