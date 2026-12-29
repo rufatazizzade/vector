@@ -4,6 +4,8 @@ AI-native browser runtime in Rust for agentic browsing and deterministic Playwri
 
 **Explore → Compile → Heal**
 
+![Vector v0.3.0 demo — Explore, Compile to zero-LLM Playwright, and Self-Heal in CI](assets/vector-demo.gif)
+
 ## Benchmarks (Linux `x86_64`, 20 iterations, deterministic local fixtures)
 
 Measured via [`vector-bench`](https://github.com/rufatazizzade/vector-bench) on Ubuntu 24.04 with Chrome 159 (full completeness `4/4`, `5/5`, `3/3`, `4/4` on every tool):
