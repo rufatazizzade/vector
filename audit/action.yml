@@ -50,12 +50,14 @@ runs:
   steps:
     - name: Install Vector CLI
       shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
       run: |
         REPO="rufatazizzade/vector"
-        if [ "${{ inputs.version }}" = "latest" ]; then
+        if [ "$INPUT_VERSION" = "latest" ]; then
           URL="https://github.com/${REPO}/releases/latest/download/vector-linux-x64.tar.gz"
         else
-          URL="https://github.com/${REPO}/releases/download/${{ inputs.version }}/vector-linux-x64.tar.gz"
+          URL="https://github.com/${REPO}/releases/download/${INPUT_VERSION}/vector-linux-x64.tar.gz"
         fi
         curl -fsSL "$URL" -o /tmp/vector.tar.gz
         tar -xzf /tmp/vector.tar.gz -C /tmp
@@ -64,24 +66,34 @@ runs:
 
     - name: Run vector audit
       shell: bash
+      env:
+        INPUT_URL: ${{ inputs.url }}
+        INPUT_CRAWL: ${{ inputs.crawl }}
+        INPUT_MAX_PAGES: ${{ inputs.max-pages }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_REPORT_OUT: ${{ inputs.report-out }}
+        INPUT_SCREENSHOT_DIR: ${{ inputs.screenshot-dir }}
+        INPUT_EMIT_REGRESSION: ${{ inputs.emit-regression }}
+        INPUT_STORAGE_STATE: ${{ inputs.storage-state }}
+        INPUT_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
       run: |
-        ARGS=(audit "${{ inputs.url }}" --format "${{ inputs.format }}" --max-pages "${{ inputs.max-pages }}")
-        if [ "${{ inputs.crawl }}" = "true" ]; then
+        ARGS=(audit "$INPUT_URL" --format "$INPUT_FORMAT" --max-pages "$INPUT_MAX_PAGES")
+        if [ "$INPUT_CRAWL" = "true" ]; then
           ARGS+=(--crawl)
         fi
-        if [ "${{ inputs.fail-on-error }}" = "true" ]; then
+        if [ "$INPUT_FAIL_ON_ERROR" = "true" ]; then
           ARGS+=(--fail-on-error)
         fi
-        if [ -n "${{ inputs.report-out }}" ]; then
-          ARGS+=(--report-out "${{ inputs.report-out }}")
+        if [ -n "$INPUT_REPORT_OUT" ]; then
+          ARGS+=(--report-out "$INPUT_REPORT_OUT")
         fi
-        if [ -n "${{ inputs.screenshot-dir }}" ]; then
-          ARGS+=(--screenshot-dir "${{ inputs.screenshot-dir }}")
+        if [ -n "$INPUT_SCREENSHOT_DIR" ]; then
+          ARGS+=(--screenshot-dir "$INPUT_SCREENSHOT_DIR")
         fi
-        if [ -n "${{ inputs.emit-regression }}" ]; then
-          ARGS+=(--emit-regression "${{ inputs.emit-regression }}")
+        if [ -n "$INPUT_EMIT_REGRESSION" ]; then
+          ARGS+=(--emit-regression "$INPUT_EMIT_REGRESSION")
         fi
-        if [ -n "${{ inputs.storage-state }}" ]; then
-          ARGS+=(--storage-state "${{ inputs.storage-state }}")
+        if [ -n "$INPUT_STORAGE_STATE" ]; then
+          ARGS+=(--storage-state "$INPUT_STORAGE_STATE")
         fi
         vector "${ARGS[@]}"

@@ -142,8 +142,18 @@ impl AuditReport {
                 AuditSeverity::Error => "ERROR",
                 AuditSeverity::Warning => "WARN",
             };
-            let msg = f.message.replace('|', "\\|");
-            let target = f.target.as_deref().unwrap_or("—").replace('|', "\\|");
+            let msg = f
+                .message
+                .replace('|', "\\|")
+                .replace("\r\n", "<br>")
+                .replace('\n', "<br>");
+            let target = f
+                .target
+                .as_deref()
+                .unwrap_or("—")
+                .replace('|', "\\|")
+                .replace("\r\n", " ")
+                .replace('\n', " ");
             out.push_str(&format!(
                 "| {sev} | `{:?}` | {msg} | `{target}` |\n",
                 f.kind
@@ -178,9 +188,11 @@ impl AuditReport {
                     f.target.as_deref().unwrap_or(&self.url)
                 ));
                 if f.severity == AuditSeverity::Error {
-                    let msg = xml_escape(&f.message);
+                    let first_line = f.message.lines().next().unwrap_or(&f.message);
+                    let attr = xml_escape(first_line);
+                    let body = xml_escape(&f.message);
                     out.push_str(&format!(
-                        "  <testcase classname=\"vector.audit\" name=\"{name}\">\n    <failure message=\"{msg}\">{msg}</failure>\n  </testcase>\n"
+                        "  <testcase classname=\"vector.audit\" name=\"{name}\">\n    <failure message=\"{attr}\">{body}</failure>\n  </testcase>\n"
                     ));
                 } else {
                     out.push_str(&format!(
@@ -267,19 +279,33 @@ pub fn normalize_same_origin_url(base_origin: &str, candidate: &str) -> Option<S
 
     let without_hash = trimmed.split('#').next().unwrap_or(trimmed);
     let origin_prefix = base_origin.trim_end_matches('/');
-    if !without_hash.starts_with(origin_prefix) {
+    let (cand_scheme, cand_rest) = without_hash.split_once("://")?;
+    let (base_scheme, base_rest) = origin_prefix.split_once("://")?;
+    if !cand_scheme.eq_ignore_ascii_case(base_scheme) || !cand_rest.starts_with(base_rest) {
         return None;
     }
-    let after_origin = &without_hash[origin_prefix.len()..];
+    let after_origin = &cand_rest[base_rest.len()..];
     if !after_origin.is_empty() && !after_origin.starts_with('/') && !after_origin.starts_with('?')
     {
         return None;
     }
 
-    let path_only = without_hash
+    let normalized = if after_origin.is_empty() || after_origin.starts_with('?') {
+        format!(
+            "{}://{base_rest}/{after_origin}",
+            base_scheme.to_ascii_lowercase()
+        )
+    } else {
+        format!(
+            "{}://{base_rest}{after_origin}",
+            base_scheme.to_ascii_lowercase()
+        )
+    };
+
+    let path_only = normalized
         .split('?')
         .next()
-        .unwrap_or(without_hash)
+        .unwrap_or(&normalized)
         .to_ascii_lowercase();
     for ext in [
         ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".pdf", ".zip", ".tar", ".gz",
@@ -290,20 +316,21 @@ pub fn normalize_same_origin_url(base_origin: &str, candidate: &str) -> Option<S
         }
     }
 
-    Some(without_hash.to_string())
+    Some(normalized)
 }
 
 /// Extracts the scheme+host(+port) origin from an HTTP(S) URL.
 pub fn extract_origin(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
-    if scheme != "http" && scheme != "https" {
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if scheme_lower != "http" && scheme_lower != "https" {
         return None;
     }
     let authority = rest.split(['/', '?', '#']).next()?;
     if authority.is_empty() {
         return None;
     }
-    Some(format!("{scheme}://{authority}"))
+    Some(format!("{scheme_lower}://{authority}"))
 }
 
 #[cfg(test)]
@@ -389,6 +416,19 @@ mod tests {
         assert_eq!(
             normalize_same_origin_url("http://127.0.0.1:4174", "http://127.0.0.1:4174/logo.svg"),
             None
+        );
+        // Normalize empty path to `/` and handle uppercase schemes
+        assert_eq!(
+            extract_origin("HTTPS://example.com/app"),
+            Some("https://example.com".to_string())
+        );
+        assert_eq!(
+            normalize_same_origin_url("https://example.com", "https://example.com"),
+            Some("https://example.com/".to_string())
+        );
+        assert_eq!(
+            normalize_same_origin_url("https://example.com", "HTTPS://example.com?tab=1"),
+            Some("https://example.com/?tab=1".to_string())
         );
     }
 

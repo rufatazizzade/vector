@@ -1,9 +1,10 @@
 //! Objective bug-oracle audit command (`vector audit`).
 
 use std::collections::{HashSet, VecDeque};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{bail, Result};
+use chrono::Utc;
 use serde::Deserialize;
 use vector_agent::{
     extract_origin, normalize_same_origin_url, AuditFinding, AuditFindingKind, AuditReport,
@@ -108,7 +109,10 @@ pub async fn run_audit(opts: AuditOptions) -> Result<()> {
 
     let origin = extract_origin(&opts.url);
     let max_pages = if opts.crawl { opts.max_pages.max(1) } else { 1 };
-    let start_url = opts.url.split('#').next().unwrap_or(&opts.url).to_string();
+    let start_url = origin
+        .as_deref()
+        .and_then(|o| normalize_same_origin_url(o, &opts.url))
+        .unwrap_or_else(|| opts.url.split('#').next().unwrap_or(&opts.url).to_string());
 
     let mut queue: VecDeque<String> = VecDeque::from([start_url.clone()]);
     let mut visited: HashSet<String> = HashSet::from([start_url]);
@@ -136,12 +140,19 @@ pub async fn run_audit(opts: AuditOptions) -> Result<()> {
             .current_url()
             .await
             .unwrap_or_else(|_| target_url.clone());
+        let normalized_current = origin
+            .as_deref()
+            .and_then(|o| normalize_same_origin_url(o, &current_url))
+            .unwrap_or_else(|| current_url.clone());
+        visited.insert(normalized_current.clone());
         let title = browser.title().await.unwrap_or_default();
         if pages_audited == 0 {
             first_url.clone_from(&current_url);
             first_title = title;
         }
-        audited_routes.push(current_url.clone());
+        if !audited_routes.contains(&normalized_current) {
+            audited_routes.push(normalized_current);
+        }
         pages_audited += 1;
 
         let telemetry = browser.drain_telemetry().await;
@@ -241,13 +252,23 @@ pub async fn run_audit(opts: AuditOptions) -> Result<()> {
             .count();
         if errors_after > errors_before {
             if let Some(dir) = &opts.screenshot_dir {
-                if let Ok(b64) = browser.capture_screenshot_base64().await {
-                    if let Ok(bytes) = decode_base64(&b64) {
-                        tokio::fs::create_dir_all(dir).await?;
-                        let path = std::path::Path::new(dir)
-                            .join(format!("audit-page-{pages_audited}.png"));
-                        tokio::fs::write(&path, bytes).await?;
-                        screenshots.push(path.display().to_string());
+                match browser.capture_screenshot_base64().await {
+                    Ok(b64) => match decode_base64(&b64) {
+                        Ok(bytes) => {
+                            tokio::fs::create_dir_all(dir).await?;
+                            let path = std::path::Path::new(dir)
+                                .join(format!("audit-page-{pages_audited}.png"));
+                            tokio::fs::write(&path, bytes).await?;
+                            screenshots.push(path.display().to_string());
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "Warning: failed to decode screenshot for {current_url}: {err}"
+                            );
+                        }
+                    },
+                    Err(err) => {
+                        eprintln!("Warning: failed to capture screenshot for {current_url}: {err}");
                     }
                 }
             }
@@ -261,10 +282,7 @@ pub async fn run_audit(opts: AuditOptions) -> Result<()> {
     } else {
         first_title
     };
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let report = AuditReport::new(first_url, title_label, format!("{ts}"), findings)
+    let report = AuditReport::new(first_url, title_label, Utc::now().to_rfc3339(), findings)
         .with_screenshots(screenshots);
 
     if let Some(spec_path) = &opts.emit_regression {
@@ -319,7 +337,13 @@ fn decode_base64(input: &str) -> Result<Vec<u8>> {
     }
     let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    let (chunks, _) = clean.as_chunks::<4>();
+    let (chunks, rem) = clean.as_chunks::<4>();
+    if !rem.is_empty() {
+        bail!(
+            "invalid base64 length: expected multiple of 4, got {} trailing byte(s)",
+            rem.len()
+        );
+    }
     for chunk in chunks {
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
