@@ -1,7 +1,7 @@
 //! Live Chromium runtime wired through `vector-browser`, `vector-cdp`, `vector-dom`,
 //! and `vector-action`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -65,10 +65,11 @@ fn str_at(strings: &[String], idx: i64) -> Option<&str> {
 
 fn build_dom_meta_map(
     snap: &dom_snapshot::CaptureSnapshotResult,
+    interactive_ids: &HashSet<i64>,
 ) -> (String, String, HashMap<i64, DomSnapshotMeta>) {
     let mut url = String::new();
     let mut title = String::new();
-    let mut map: HashMap<i64, DomSnapshotMeta> = HashMap::new();
+    let mut map: HashMap<i64, DomSnapshotMeta> = HashMap::with_capacity(interactive_ids.len());
     let strings = &snap.strings;
 
     for (doc_idx, doc) in snap.documents.iter().enumerate() {
@@ -81,26 +82,34 @@ fn build_dom_meta_map(
             }
         }
 
+        if interactive_ids.is_empty() {
+            continue;
+        }
         let Some(backend_ids) = doc.nodes.backend_node_id.as_ref() else {
             continue;
         };
         let node_names = doc.nodes.node_name.as_deref().unwrap_or(&[]);
         let attrs_list = doc.nodes.attributes.as_deref().unwrap_or(&[]);
 
-        // Map node_index -> layout bounding box in O(L).
-        let mut bounds_by_node_idx: HashMap<usize, BoundingBox> =
-            HashMap::with_capacity(doc.layout.node_index.len());
+        // Map node_index -> layout bounding box in O(L), skipping nodes with no rect.
+        let mut bounds_by_node_idx: HashMap<usize, BoundingBox> = HashMap::new();
         for (layout_i, &n_idx) in doc.layout.node_index.iter().enumerate() {
             if let (Ok(ni), Some(b)) = (usize::try_from(n_idx), doc.layout.bounds.get(layout_i)) {
                 if b.len() >= 4 {
-                    bounds_by_node_idx.insert(ni, BoundingBox::new(b[0], b[1], b[2], b[3]));
+                    if let Some(&bid) = backend_ids.get(ni) {
+                        if interactive_ids.contains(&bid.as_i64()) {
+                            bounds_by_node_idx.insert(ni, BoundingBox::new(b[0], b[1], b[2], b[3]));
+                        }
+                    }
                 }
             }
         }
 
-        // First pass: capture label[for] text mappings by id if present (fast lookup later).
-        let mut id_by_node_idx: HashMap<usize, String> = HashMap::new();
         for (ni, &bid) in backend_ids.iter().enumerate() {
+            let bid_i64 = bid.as_i64();
+            if !interactive_ids.contains(&bid_i64) {
+                continue;
+            }
             let tag = node_names
                 .get(ni)
                 .and_then(|&i| str_at(strings, i))
@@ -126,9 +135,6 @@ fn build_dom_meta_map(
                         "data-testid" | "data-test-id" => test_id = Some(v.to_string()),
                         "href" => href = Some(v.to_string()),
                         "type" => input_type = Some(v.to_string()),
-                        "id" => {
-                            id_by_node_idx.insert(ni, v.to_string());
-                        }
                         _ => {}
                     }
                 }
@@ -144,7 +150,7 @@ fn build_dom_meta_map(
                 || bbox.is_some()
             {
                 map.insert(
-                    bid.as_i64(),
+                    bid_i64,
                     DomSnapshotMeta {
                         tag,
                         placeholder,
@@ -426,24 +432,30 @@ impl LiveBrowser {
             dom_snapshot::capture_snapshot(&self.client, &ds_params, Some(&self.session_id)),
         )?;
 
-        let (url, title, meta_map) = build_dom_meta_map(&ds);
-
         self.generation = self.generation.saturating_add(1);
         let frame_id = self.target_id.as_str().to_string();
         let session_str = self.session_id.as_str().to_string();
 
+        let mut interactive_ids: HashSet<i64> = HashSet::new();
         let mut raw_nodes: Vec<RawNodeInput> = ax
             .nodes
             .into_iter()
             .filter_map(|node| {
+                // Skip ignored AX nodes before allocating any strings.
+                if node.ignored {
+                    return None;
+                }
                 let backend_node_id = node.backend_dom_node_id?.as_i64();
                 let role_str = node
                     .role
                     .as_ref()
                     .and_then(|v| v.value.as_ref())
                     .and_then(|v| v.as_str())
-                    .unwrap_or("generic")
-                    .to_string();
+                    .unwrap_or("generic");
+                if SemanticRole::from_ax_role(role_str).is_interactive() {
+                    interactive_ids.insert(backend_node_id);
+                }
+                let role_str = role_str.to_string();
                 let name = node
                     .name
                     .as_ref()
@@ -499,7 +511,7 @@ impl LiveBrowser {
                         checked,
                         ..NodeState::default()
                     },
-                    ignored: node.ignored,
+                    ignored: false,
                     visible: true,
                     opacity: Some(1.0),
                     ..RawNodeInput::default()
@@ -507,9 +519,11 @@ impl LiveBrowser {
             })
             .collect();
 
-        // Enrich interactive nodes from the in-memory DOMSnapshot map (zero extra CDP round-trips).
+        let (url, title, meta_map) = build_dom_meta_map(&ds, &interactive_ids);
+
+        // Enrich interactive nodes from the filtered in-memory DOMSnapshot map.
         for node in &mut raw_nodes {
-            if node.ignored || !SemanticRole::from_ax_role(&node.role).is_interactive() {
+            if !interactive_ids.contains(&node.backend_node_id) {
                 continue;
             }
             if let Some(meta) = meta_map.get(&node.backend_node_id) {
