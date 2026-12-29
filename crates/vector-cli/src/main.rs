@@ -167,6 +167,12 @@ enum Commands {
         /// Milliseconds to wait after navigation for async JS/network to settle.
         #[arg(long, default_value_t = 300)]
         settle_ms: u64,
+        /// Follow same-origin links to audit multiple pages in one session.
+        #[arg(long)]
+        crawl: bool,
+        /// Maximum number of pages to visit when `--crawl` is enabled.
+        #[arg(long, default_value_t = 10)]
+        max_pages: usize,
         /// Run Chrome visibly instead of headless.
         #[arg(long)]
         headful: bool,
@@ -324,6 +330,8 @@ async fn main() -> Result<()> {
             format,
             fail_on_error,
             settle_ms,
+            crawl,
+            max_pages,
             headful,
         } => {
             let format = audit::AuditFormat::parse(&format)?;
@@ -333,6 +341,8 @@ async fn main() -> Result<()> {
                 format,
                 fail_on_error,
                 settle_ms,
+                crawl,
+                max_pages,
                 headful,
             })
             .await?;

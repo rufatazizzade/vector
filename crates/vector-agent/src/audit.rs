@@ -138,6 +138,61 @@ impl AuditReport {
     }
 }
 
+/// Returns a canonicalized same-origin crawl URL (stripping `#fragment`),
+/// or `None` if `candidate` is off-origin, non-HTTP(S), or points to a static asset.
+pub fn normalize_same_origin_url(base_origin: &str, candidate: &str) -> Option<String> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("mailto:")
+        || trimmed.starts_with("tel:")
+        || trimmed.starts_with("javascript:")
+        || trimmed.starts_with("data:")
+    {
+        return None;
+    }
+
+    let without_hash = trimmed.split('#').next().unwrap_or(trimmed);
+    let origin_prefix = base_origin.trim_end_matches('/');
+    if !without_hash.starts_with(origin_prefix) {
+        return None;
+    }
+    let after_origin = &without_hash[origin_prefix.len()..];
+    if !after_origin.is_empty() && !after_origin.starts_with('/') && !after_origin.starts_with('?')
+    {
+        return None;
+    }
+
+    let path_only = without_hash
+        .split('?')
+        .next()
+        .unwrap_or(without_hash)
+        .to_ascii_lowercase();
+    for ext in [
+        ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".pdf", ".zip", ".tar", ".gz",
+        ".css", ".js", ".woff", ".woff2", ".mp4", ".mp3",
+    ] {
+        if path_only.ends_with(ext) {
+            return None;
+        }
+    }
+
+    Some(without_hash.to_string())
+}
+
+/// Extracts the scheme+host(+port) origin from an HTTP(S) URL.
+pub fn extract_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{authority}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,5 +241,41 @@ mod tests {
         assert!(md.contains("NetworkFailure"));
         assert!(md.contains("HorizontalOverflow"));
         assert!(md.contains("HTTP 500"));
+    }
+
+    #[test]
+    fn normalizes_same_origin_crawl_urls_and_skips_assets_and_external() {
+        let origin = extract_origin("http://127.0.0.1:4174/docs?a=1#top");
+        assert_eq!(origin.as_deref(), Some("http://127.0.0.1:4174"));
+
+        assert_eq!(
+            normalize_same_origin_url("http://127.0.0.1:4174", "http://127.0.0.1:4174/about#team"),
+            Some("http://127.0.0.1:4174/about".to_string())
+        );
+        // Reject external origins and sneaky prefix collisions
+        assert_eq!(
+            normalize_same_origin_url(
+                "http://127.0.0.1:4174",
+                "https://github.com/rufatazizzade/vector"
+            ),
+            None
+        );
+        assert_eq!(
+            normalize_same_origin_url("http://example.com", "http://example.com.evil.test/x"),
+            None
+        );
+        // Reject fragments, mailto, and binary assets
+        assert_eq!(
+            normalize_same_origin_url("http://127.0.0.1:4174", "#section"),
+            None
+        );
+        assert_eq!(
+            normalize_same_origin_url("http://127.0.0.1:4174", "mailto:hi@acme.dev"),
+            None
+        );
+        assert_eq!(
+            normalize_same_origin_url("http://127.0.0.1:4174", "http://127.0.0.1:4174/logo.svg"),
+            None
+        );
     }
 }

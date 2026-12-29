@@ -1,10 +1,14 @@
 //! Objective bug-oracle audit command (`vector audit`).
 
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
 use serde::Deserialize;
-use vector_agent::{AuditFinding, AuditFindingKind, AuditReport, AuditSeverity};
+use vector_agent::{
+    extract_origin, normalize_same_origin_url, AuditFinding, AuditFindingKind, AuditReport,
+    AuditSeverity,
+};
 use vector_browser::{ConsoleLevel, LaunchConfig};
 use vector_daemon::{LiveBrowser, StorageState};
 
@@ -35,6 +39,8 @@ pub struct AuditOptions {
     pub format: AuditFormat,
     pub fail_on_error: bool,
     pub settle_ms: u64,
+    pub crawl: bool,
+    pub max_pages: usize,
     pub headful: bool,
 }
 
@@ -47,6 +53,8 @@ struct DomAuditPayload {
     horizontal_overflow: Option<String>,
     #[serde(default)]
     unlabeled_controls: Vec<String>,
+    #[serde(default)]
+    links: Vec<String>,
 }
 
 const DOM_AUDIT_JS: &str = r"JSON.stringify((() => {
@@ -73,7 +81,8 @@ const DOM_AUDIT_JS: &str = r"JSON.stringify((() => {
       unlabeledControls.push(id);
     }
   }
-  return { brokenImages, horizontalOverflow, unlabeledControls };
+  const links = Array.from(document.querySelectorAll('a[href]')).map(a => a.href);
+  return { brokenImages, horizontalOverflow, unlabeledControls, links };
 })())";
 
 /// Launches Chrome, navigates to `opts.url`, collects CDP telemetry + DOM/layout
@@ -90,99 +99,140 @@ pub async fn run_audit(opts: AuditOptions) -> Result<()> {
         browser.import_storage_state(&state).await?;
     }
 
-    browser.navigate(&opts.url).await?;
-    if opts.settle_ms > 0 {
-        tokio::time::sleep(Duration::from_millis(opts.settle_ms)).await;
-    }
+    let origin = extract_origin(&opts.url);
+    let max_pages = if opts.crawl { opts.max_pages.max(1) } else { 1 };
+    let start_url = opts.url.split('#').next().unwrap_or(&opts.url).to_string();
 
-    let url = browser
-        .current_url()
-        .await
-        .unwrap_or_else(|_| opts.url.clone());
-    let title = browser.title().await.unwrap_or_default();
-    let telemetry = browser.drain_telemetry().await;
-    let dom_raw = browser.eval_string(DOM_AUDIT_JS).await.unwrap_or_default();
-    let _ = browser.close().await;
-
+    let mut queue: VecDeque<String> = VecDeque::from([start_url.clone()]);
+    let mut visited: HashSet<String> = HashSet::from([start_url]);
     let mut findings = Vec::new();
+    let mut first_url = opts.url.clone();
+    let mut first_title = String::new();
+    let mut pages_audited: usize = 0;
 
-    for entry in telemetry.console {
-        if entry.level == ConsoleLevel::Error {
+    while let Some(target_url) = queue.pop_front() {
+        if pages_audited >= max_pages {
+            break;
+        }
+        browser.navigate(&target_url).await?;
+        if opts.settle_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(opts.settle_ms)).await;
+        }
+
+        let current_url = browser
+            .current_url()
+            .await
+            .unwrap_or_else(|_| target_url.clone());
+        let title = browser.title().await.unwrap_or_default();
+        if pages_audited == 0 {
+            first_url.clone_from(&current_url);
+            first_title = title;
+        }
+        pages_audited += 1;
+
+        let telemetry = browser.drain_telemetry().await;
+        let dom_raw = browser.eval_string(DOM_AUDIT_JS).await.unwrap_or_default();
+
+        for entry in telemetry.console {
+            if entry.level == ConsoleLevel::Error {
+                findings.push(AuditFinding {
+                    kind: AuditFindingKind::ConsoleError,
+                    severity: AuditSeverity::Error,
+                    message: entry.text,
+                    target: entry.url.or_else(|| Some(current_url.clone())),
+                });
+            }
+        }
+
+        for exc in telemetry.exceptions {
             findings.push(AuditFinding {
-                kind: AuditFindingKind::ConsoleError,
+                kind: AuditFindingKind::PageException,
                 severity: AuditSeverity::Error,
-                message: entry.text,
-                target: entry.url,
+                message: exc.message,
+                target: exc.url.or_else(|| Some(current_url.clone())),
             });
         }
-    }
 
-    for exc in telemetry.exceptions {
-        findings.push(AuditFinding {
-            kind: AuditFindingKind::PageException,
-            severity: AuditSeverity::Error,
-            message: exc.message,
-            target: exc.url,
-        });
-    }
-
-    for req in telemetry.network {
-        if req.failed {
-            findings.push(AuditFinding {
-                kind: AuditFindingKind::NetworkFailure,
-                severity: AuditSeverity::Error,
-                message: format!(
-                    "{} {} failed ({})",
-                    req.method,
-                    req.url,
-                    req.error_text.as_deref().unwrap_or("network error")
-                ),
-                target: Some(req.url),
-            });
-        } else if let Some(status) = req.status {
-            if status >= 400 {
+        for req in telemetry.network {
+            if req.failed {
                 findings.push(AuditFinding {
                     kind: AuditFindingKind::NetworkFailure,
                     severity: AuditSeverity::Error,
-                    message: format!("HTTP {status} on {} {}", req.method, req.url),
+                    message: format!(
+                        "{} {} failed ({})",
+                        req.method,
+                        req.url,
+                        req.error_text.as_deref().unwrap_or("network error")
+                    ),
                     target: Some(req.url),
                 });
+            } else if let Some(status) = req.status {
+                if status >= 400 {
+                    findings.push(AuditFinding {
+                        kind: AuditFindingKind::NetworkFailure,
+                        severity: AuditSeverity::Error,
+                        message: format!("HTTP {status} on {} {}", req.method, req.url),
+                        target: Some(req.url),
+                    });
+                }
+            }
+        }
+
+        if let Ok(dom) = serde_json::from_str::<DomAuditPayload>(&dom_raw) {
+            for src in dom.broken_images {
+                findings.push(AuditFinding {
+                    kind: AuditFindingKind::BrokenImage,
+                    severity: AuditSeverity::Error,
+                    message: format!("Broken image (naturalWidth === 0): {src}"),
+                    target: Some(format!("{current_url} :: {src}")),
+                });
+            }
+            if let Some(msg) = dom.horizontal_overflow {
+                findings.push(AuditFinding {
+                    kind: AuditFindingKind::HorizontalOverflow,
+                    severity: AuditSeverity::Warning,
+                    message: msg,
+                    target: Some(current_url.clone()),
+                });
+            }
+            for sel in dom.unlabeled_controls {
+                findings.push(AuditFinding {
+                    kind: AuditFindingKind::UnlabeledControl,
+                    severity: AuditSeverity::Warning,
+                    message: "Interactive control missing text, aria-label, title, or img alt"
+                        .to_string(),
+                    target: Some(format!("{current_url} :: {sel}")),
+                });
+            }
+
+            if opts.crawl {
+                if let Some(ref base_origin) = origin {
+                    for href in dom.links {
+                        if visited.len() >= max_pages {
+                            break;
+                        }
+                        if let Some(norm) = normalize_same_origin_url(base_origin, &href) {
+                            if visited.insert(norm.clone()) {
+                                queue.push_back(norm);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
-    if let Ok(dom) = serde_json::from_str::<DomAuditPayload>(&dom_raw) {
-        for src in dom.broken_images {
-            findings.push(AuditFinding {
-                kind: AuditFindingKind::BrokenImage,
-                severity: AuditSeverity::Error,
-                message: format!("Broken image (naturalWidth === 0): {src}"),
-                target: Some(src),
-            });
-        }
-        if let Some(msg) = dom.horizontal_overflow {
-            findings.push(AuditFinding {
-                kind: AuditFindingKind::HorizontalOverflow,
-                severity: AuditSeverity::Warning,
-                message: msg,
-                target: Some("document".to_string()),
-            });
-        }
-        for sel in dom.unlabeled_controls {
-            findings.push(AuditFinding {
-                kind: AuditFindingKind::UnlabeledControl,
-                severity: AuditSeverity::Warning,
-                message: "Interactive control missing text, aria-label, title, or img alt"
-                    .to_string(),
-                target: Some(sel),
-            });
-        }
-    }
+    let _ = browser.close().await;
 
+    let title_label = if opts.crawl {
+        format!("{first_title} ({pages_audited} page(s) crawled)")
+    } else {
+        first_title
+    };
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let report = AuditReport::new(url, title, format!("{ts}"), findings);
+    let report = AuditReport::new(first_url, title_label, format!("{ts}"), findings);
 
     match opts.format {
         AuditFormat::Text => print!("{}", report.to_text()),
