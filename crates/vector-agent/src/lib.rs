@@ -1,6 +1,7 @@
 //! AI-native agent runtime, LLM tool-calling abstractions, loop guards,
 //! and heuristic locator self-healing for Vector.
 
+pub mod audit;
 pub mod error;
 pub mod heal;
 pub mod loop_guard;
@@ -10,6 +11,10 @@ pub mod playwright_log;
 pub mod provider;
 pub mod runner;
 
+pub use audit::{
+    extract_origin, normalize_same_origin_url, AuditFinding, AuditFindingKind, AuditReport,
+    AuditSeverity, AuditSummary,
+};
 pub use error::AgentError;
 pub use heal::{
     format_unified_diff, heal_locator, propose_heals, BrokenLocator, HealPatch, HealProposal,

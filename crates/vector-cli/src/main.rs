@@ -1,5 +1,6 @@
 //! Command-line interface for the Vector AI-native browser runtime.
 
+mod audit;
 mod heal;
 mod mcp;
 mod run;
@@ -150,6 +151,41 @@ enum Commands {
         #[arg(long)]
         storage_state: Option<String>,
     },
+    /// Run objective bug oracles (console, exceptions, network, layout) against a URL.
+    Audit {
+        /// Page URL to audit.
+        url: String,
+        /// Optional Playwright `storageState.json` file for authenticated routes.
+        #[arg(long)]
+        storage_state: Option<String>,
+        /// Output format: `text`, `json`, `markdown`, or `junit`.
+        #[arg(long, default_value = "text")]
+        format: String,
+        /// Exit with non-zero status if any error-level finding is detected.
+        #[arg(long)]
+        fail_on_error: bool,
+        /// Milliseconds to wait after navigation for async JS/network to settle.
+        #[arg(long, default_value_t = 300)]
+        settle_ms: u64,
+        /// Follow same-origin links to audit multiple pages in one session.
+        #[arg(long)]
+        crawl: bool,
+        /// Maximum number of pages to visit when `--crawl` is enabled.
+        #[arg(long, default_value_t = 10)]
+        max_pages: usize,
+        /// Write a Playwright regression `.spec.ts` covering all audited routes.
+        #[arg(long)]
+        emit_regression: Option<String>,
+        /// Save PNG screenshots to this directory for any page with error-level findings.
+        #[arg(long)]
+        screenshot_dir: Option<String>,
+        /// Optional file path to write the rendered audit report instead of stdout.
+        #[arg(long)]
+        report_out: Option<String>,
+        /// Run Chrome visibly instead of headless.
+        #[arg(long)]
+        headful: bool,
+    },
     /// Serve the calm paper-light Vector local Web UI.
     Ui {
         /// Bind address for the UI server.
@@ -294,6 +330,35 @@ async fn main() -> Result<()> {
                 min_score,
                 headful,
                 storage_state,
+            })
+            .await?;
+        }
+        Commands::Audit {
+            url,
+            storage_state,
+            format,
+            fail_on_error,
+            settle_ms,
+            crawl,
+            max_pages,
+            emit_regression,
+            screenshot_dir,
+            report_out,
+            headful,
+        } => {
+            let format = audit::AuditFormat::parse(&format)?;
+            audit::run_audit(audit::AuditOptions {
+                url,
+                storage_state,
+                format,
+                fail_on_error,
+                settle_ms,
+                crawl,
+                max_pages,
+                emit_regression,
+                screenshot_dir,
+                report_out,
+                headful,
             })
             .await?;
         }

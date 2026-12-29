@@ -1,0 +1,99 @@
+name: "Vector Audit"
+description: "Crawl a live URL for console errors, page exceptions, 4xx/5xx requests, and broken images — emit JUnit/Markdown and screenshots."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  url:
+    description: "Target preview or staging URL to audit"
+    required: true
+  crawl:
+    description: "Follow same-origin links across multiple pages"
+    required: false
+    default: "true"
+  max-pages:
+    description: "Maximum pages to visit when crawl is enabled"
+    required: false
+    default: "10"
+  format:
+    description: "Report format (text, json, markdown, or junit)"
+    required: false
+    default: "markdown"
+  report-out:
+    description: "Optional file path to write the rendered audit report"
+    required: false
+    default: ""
+  screenshot-dir:
+    description: "Optional directory to save PNG screenshots on error pages"
+    required: false
+    default: ""
+  emit-regression:
+    description: "Optional output path for a generated Playwright regression .spec.ts"
+    required: false
+    default: ""
+  storage-state:
+    description: "Optional Playwright storageState.json path for authenticated routes"
+    required: false
+    default: ""
+  fail-on-error:
+    description: "Exit non-zero if any error-level finding is detected"
+    required: false
+    default: "true"
+  version:
+    description: "Vector release tag to install (e.g. v0.4.0)"
+    required: false
+    default: "latest"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install Vector CLI
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        REPO="rufatazizzade/vector"
+        if [ "$INPUT_VERSION" = "latest" ]; then
+          URL="https://github.com/${REPO}/releases/latest/download/vector-linux-x64.tar.gz"
+        else
+          URL="https://github.com/${REPO}/releases/download/${INPUT_VERSION}/vector-linux-x64.tar.gz"
+        fi
+        curl -fsSL "$URL" -o /tmp/vector.tar.gz
+        tar -xzf /tmp/vector.tar.gz -C /tmp
+        chmod +x /tmp/vector-linux-x64
+        mv /tmp/vector-linux-x64 /usr/local/bin/vector
+
+    - name: Run vector audit
+      shell: bash
+      env:
+        INPUT_URL: ${{ inputs.url }}
+        INPUT_CRAWL: ${{ inputs.crawl }}
+        INPUT_MAX_PAGES: ${{ inputs.max-pages }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_REPORT_OUT: ${{ inputs.report-out }}
+        INPUT_SCREENSHOT_DIR: ${{ inputs.screenshot-dir }}
+        INPUT_EMIT_REGRESSION: ${{ inputs.emit-regression }}
+        INPUT_STORAGE_STATE: ${{ inputs.storage-state }}
+        INPUT_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+      run: |
+        ARGS=(audit "$INPUT_URL" --format "$INPUT_FORMAT" --max-pages "$INPUT_MAX_PAGES")
+        if [ "$INPUT_CRAWL" = "true" ]; then
+          ARGS+=(--crawl)
+        fi
+        if [ "$INPUT_FAIL_ON_ERROR" = "true" ]; then
+          ARGS+=(--fail-on-error)
+        fi
+        if [ -n "$INPUT_REPORT_OUT" ]; then
+          ARGS+=(--report-out "$INPUT_REPORT_OUT")
+        fi
+        if [ -n "$INPUT_SCREENSHOT_DIR" ]; then
+          ARGS+=(--screenshot-dir "$INPUT_SCREENSHOT_DIR")
+        fi
+        if [ -n "$INPUT_EMIT_REGRESSION" ]; then
+          ARGS+=(--emit-regression "$INPUT_EMIT_REGRESSION")
+        fi
+        if [ -n "$INPUT_STORAGE_STATE" ]; then
+          ARGS+=(--storage-state "$INPUT_STORAGE_STATE")
+        fi
+        vector "${ARGS[@]}"

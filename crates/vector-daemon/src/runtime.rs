@@ -689,6 +689,17 @@ impl LiveBrowser {
         Ok(())
     }
 
+    /// Captures the current page as a base64-encoded PNG via `Page.captureScreenshot`.
+    pub async fn capture_screenshot_base64(&self) -> Result<String, RuntimeError> {
+        let params = page::CaptureScreenshotParams {
+            format: Some("png".to_string()),
+            from_surface: Some(true),
+            ..page::CaptureScreenshotParams::default()
+        };
+        let res = page::capture_screenshot(&self.client, &params, Some(&self.session_id)).await?;
+        Ok(res.data)
+    }
+
     /// Evaluates a JS expression and returns its string value.
     pub async fn eval_string(&self, expression: &str) -> Result<String, RuntimeError> {
         let mut params = runtime::EvaluateParams::new(expression);

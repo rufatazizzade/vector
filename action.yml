@@ -20,7 +20,7 @@ inputs:
     required: false
     default: "0.25"
   version:
-    description: "Vector release tag to install (e.g. v0.3.0)"
+    description: "Vector release tag to install (e.g. v0.4.0)"
     required: false
     default: "latest"
 
@@ -29,12 +29,14 @@ runs:
   steps:
     - name: Install Vector CLI
       shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
       run: |
         REPO="rufatazizzade/vector"
-        if [ "${{ inputs.version }}" = "latest" ]; then
+        if [ "$INPUT_VERSION" = "latest" ]; then
           URL="https://github.com/${REPO}/releases/latest/download/vector-linux-x64.tar.gz"
         else
-          URL="https://github.com/${REPO}/releases/download/${{ inputs.version }}/vector-linux-x64.tar.gz"
+          URL="https://github.com/${REPO}/releases/download/${INPUT_VERSION}/vector-linux-x64.tar.gz"
         fi
         curl -fsSL "$URL" -o /tmp/vector.tar.gz
         tar -xzf /tmp/vector.tar.gz -C /tmp
@@ -43,12 +45,14 @@ runs:
 
     - name: Run vector heal
       shell: bash
+      env:
+        INPUT_URL: ${{ inputs.url }}
+        INPUT_LOG_FILE: ${{ inputs.log-file }}
+        INPUT_APPLY: ${{ inputs.apply }}
+        INPUT_MIN_SCORE: ${{ inputs.min-score }}
       run: |
-        APPLY_FLAG=""
-        if [ "${{ inputs.apply }}" = "true" ]; then
-          APPLY_FLAG="--apply"
+        ARGS=(heal "$INPUT_URL" --from-log "$INPUT_LOG_FILE" --min-score "$INPUT_MIN_SCORE")
+        if [ "$INPUT_APPLY" = "true" ]; then
+          ARGS+=(--apply)
         fi
-        vector heal "${{ inputs.url }}" \
-          --from-log "${{ inputs.log-file }}" \
-          --min-score "${{ inputs.min-score }}" \
-          $APPLY_FLAG
+        vector "${ARGS[@]}"
