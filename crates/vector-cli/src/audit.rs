@@ -1,0 +1,198 @@
+//! Objective bug-oracle audit command (`vector audit`).
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Result};
+use serde::Deserialize;
+use vector_agent::{AuditFinding, AuditFindingKind, AuditReport, AuditSeverity};
+use vector_browser::{ConsoleLevel, LaunchConfig};
+use vector_daemon::{LiveBrowser, StorageState};
+
+/// Output format for `vector audit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditFormat {
+    Text,
+    Json,
+    Markdown,
+}
+
+impl AuditFormat {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.to_ascii_lowercase().as_str() {
+            "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            "markdown" | "md" => Ok(Self::Markdown),
+            other => bail!("unsupported audit format '{other}' (use text, json, or markdown)"),
+        }
+    }
+}
+
+/// Options for `vector audit`.
+#[derive(Debug, Clone)]
+pub struct AuditOptions {
+    pub url: String,
+    pub storage_state: Option<String>,
+    pub format: AuditFormat,
+    pub fail_on_error: bool,
+    pub settle_ms: u64,
+    pub headful: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DomAuditPayload {
+    #[serde(default)]
+    broken_images: Vec<String>,
+    #[serde(default)]
+    horizontal_overflow: Option<String>,
+    #[serde(default)]
+    unlabeled_controls: Vec<String>,
+}
+
+const DOM_AUDIT_JS: &str = r"JSON.stringify((() => {
+  const brokenImages = [];
+  for (const img of document.querySelectorAll('img')) {
+    if (img.complete && img.naturalWidth === 0) {
+      brokenImages.push(img.getAttribute('src') || '<inline-img>');
+    }
+  }
+  const sw = document.documentElement.scrollWidth;
+  const iw = window.innerWidth;
+  const horizontalOverflow = sw > iw + 1 ? `scrollWidth ${sw}px > innerWidth ${iw}px` : null;
+
+  const unlabeledControls = [];
+  for (const el of document.querySelectorAll('button, a[href]')) {
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
+    const text = (el.innerText || el.textContent || '').trim();
+    const aria = (el.getAttribute('aria-label') || '').trim();
+    const title = (el.getAttribute('title') || '').trim();
+    const imgAlt = Array.from(el.querySelectorAll('img')).some(i => (i.getAttribute('alt') || '').trim().length > 0);
+    if (!text && !aria && !title && !imgAlt) {
+      const id = el.id ? `#${el.id}` : el.tagName.toLowerCase();
+      unlabeledControls.push(id);
+    }
+  }
+  return { brokenImages, horizontalOverflow, unlabeledControls };
+})())";
+
+/// Launches Chrome, navigates to `opts.url`, collects CDP telemetry + DOM/layout
+/// bug-oracle checks, prints the report, and optionally exits non-zero on errors.
+pub async fn run_audit(opts: AuditOptions) -> Result<()> {
+    let mut browser = LiveBrowser::launch(LaunchConfig {
+        headless: !opts.headful,
+        ..LaunchConfig::default()
+    })
+    .await?;
+
+    if let Some(state_path) = &opts.storage_state {
+        let state = StorageState::load_from_file(state_path).await?;
+        browser.import_storage_state(&state).await?;
+    }
+
+    browser.navigate(&opts.url).await?;
+    if opts.settle_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(opts.settle_ms)).await;
+    }
+
+    let url = browser
+        .current_url()
+        .await
+        .unwrap_or_else(|_| opts.url.clone());
+    let title = browser.title().await.unwrap_or_default();
+    let telemetry = browser.drain_telemetry().await;
+    let dom_raw = browser.eval_string(DOM_AUDIT_JS).await.unwrap_or_default();
+    let _ = browser.close().await;
+
+    let mut findings = Vec::new();
+
+    for entry in telemetry.console {
+        if entry.level == ConsoleLevel::Error {
+            findings.push(AuditFinding {
+                kind: AuditFindingKind::ConsoleError,
+                severity: AuditSeverity::Error,
+                message: entry.text,
+                target: entry.url,
+            });
+        }
+    }
+
+    for exc in telemetry.exceptions {
+        findings.push(AuditFinding {
+            kind: AuditFindingKind::PageException,
+            severity: AuditSeverity::Error,
+            message: exc.message,
+            target: exc.url,
+        });
+    }
+
+    for req in telemetry.network {
+        if req.failed {
+            findings.push(AuditFinding {
+                kind: AuditFindingKind::NetworkFailure,
+                severity: AuditSeverity::Error,
+                message: format!(
+                    "{} {} failed ({})",
+                    req.method,
+                    req.url,
+                    req.error_text.as_deref().unwrap_or("network error")
+                ),
+                target: Some(req.url),
+            });
+        } else if let Some(status) = req.status {
+            if status >= 400 {
+                findings.push(AuditFinding {
+                    kind: AuditFindingKind::NetworkFailure,
+                    severity: AuditSeverity::Error,
+                    message: format!("HTTP {status} on {} {}", req.method, req.url),
+                    target: Some(req.url),
+                });
+            }
+        }
+    }
+
+    if let Ok(dom) = serde_json::from_str::<DomAuditPayload>(&dom_raw) {
+        for src in dom.broken_images {
+            findings.push(AuditFinding {
+                kind: AuditFindingKind::BrokenImage,
+                severity: AuditSeverity::Error,
+                message: format!("Broken image (naturalWidth === 0): {src}"),
+                target: Some(src),
+            });
+        }
+        if let Some(msg) = dom.horizontal_overflow {
+            findings.push(AuditFinding {
+                kind: AuditFindingKind::HorizontalOverflow,
+                severity: AuditSeverity::Warning,
+                message: msg,
+                target: Some("document".to_string()),
+            });
+        }
+        for sel in dom.unlabeled_controls {
+            findings.push(AuditFinding {
+                kind: AuditFindingKind::UnlabeledControl,
+                severity: AuditSeverity::Warning,
+                message: "Interactive control missing text, aria-label, title, or img alt"
+                    .to_string(),
+                target: Some(sel),
+            });
+        }
+    }
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let report = AuditReport::new(url, title, format!("{ts}"), findings);
+
+    match opts.format {
+        AuditFormat::Text => print!("{}", report.to_text()),
+        AuditFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        AuditFormat::Markdown => print!("{}", report.to_markdown()),
+    }
+
+    if opts.fail_on_error && !report.is_clean() {
+        bail!("audit found {} error-level issue(s)", report.summary.errors);
+    }
+
+    Ok(())
+}
