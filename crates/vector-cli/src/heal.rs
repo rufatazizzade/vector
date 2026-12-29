@@ -1,7 +1,7 @@
 //! Self-healing command for broken Playwright locators (`vector heal`).
 
 use anyhow::{bail, Result};
-use vector_agent::{heal_locator, parse_playwright_failures, BrokenLocator};
+use vector_agent::{heal_locator, parse_playwright_failures, parse_playwright_json, BrokenLocator};
 use vector_browser::LaunchConfig;
 use vector_daemon::{LiveBrowser, StorageState};
 use vector_dom::PlaywrightLocator;
@@ -11,6 +11,7 @@ use vector_dom::PlaywrightLocator;
 pub struct HealOptions {
     pub url: String,
     pub from_log: Option<String>,
+    pub from_json: Option<String>,
     pub apply: bool,
     pub file: String,
     pub line: usize,
@@ -27,7 +28,17 @@ pub struct HealOptions {
 /// Navigates to `opts.url`, snapshots the live DOM, and prints unified diff patches
 /// for broken Playwright locators (from `--from-log` or explicit CLI flags).
 pub async fn run_heal(opts: HealOptions) -> Result<()> {
-    let targets: Vec<(BrokenLocator, Option<String>)> = if let Some(log_path) = &opts.from_log {
+    let targets: Vec<(BrokenLocator, Option<String>)> = if let Some(json_path) = &opts.from_json {
+        let content = tokio::fs::read_to_string(json_path).await?;
+        let parsed = parse_playwright_json(&content)?;
+        if parsed.is_empty() {
+            bail!("no failing Playwright locators found in {json_path}");
+        }
+        parsed
+            .into_iter()
+            .map(|p| (p.broken, Some(p.raw_expression)))
+            .collect()
+    } else if let Some(log_path) = &opts.from_log {
         let content = tokio::fs::read_to_string(log_path).await?;
         let parsed = parse_playwright_failures(&content);
         if parsed.is_empty() {
@@ -53,7 +64,9 @@ pub async fn run_heal(opts: HealOptions) -> Result<()> {
         } else if let Some(text) = opts.name {
             PlaywrightLocator::Text { text, exact: false }
         } else {
-            bail!("provide --from-log or one of --role, --label, --test-id, --selector, --name");
+            bail!(
+                "provide --from-json, --from-log, or one of --role, --label, --test-id, --selector, --name"
+            );
         };
         vec![(
             BrokenLocator::from_locator(&opts.file, opts.line, locator),
