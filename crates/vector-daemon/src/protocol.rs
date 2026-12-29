@@ -1,0 +1,231 @@
+//! Line-delimited JSON protocol types for communicating with the Vector daemon.
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Default Unix domain socket path for the Vector daemon.
+pub const DEFAULT_SOCKET_PATH: &str = "/tmp/vector-daemon.sock";
+
+/// A line-delimited JSON request sent to the Vector daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonRequest {
+    /// Unique request identifier echoed back in the response.
+    pub id: String,
+    /// Command to execute.
+    pub command: DaemonCommand,
+}
+
+impl DaemonRequest {
+    /// Create a new request with a freshly generated UUIDv4 identifier.
+    pub fn new(command: DaemonCommand) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            command,
+        }
+    }
+
+    /// Create a new request with an explicit identifier.
+    pub fn with_id(id: impl Into<String>, command: DaemonCommand) -> Self {
+        Self {
+            id: id.into(),
+            command,
+        }
+    }
+
+    /// Serialize this request to a single-line JSON string (without trailing newline).
+    pub fn to_json_line(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// Deserialize a request from a single JSON line.
+    pub fn from_json_line(line: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(line.trim())
+    }
+}
+
+/// Commands accepted by the Vector daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DaemonCommand {
+    /// Health check.
+    Ping,
+    /// Navigate to a URL.
+    Open {
+        /// Destination URL.
+        url: String,
+    },
+    /// Capture a semantic DOM snapshot of the current page.
+    Snapshot,
+    /// Click an element identified by its semantic ref (e.g. `@e1`).
+    Click {
+        /// Target element reference.
+        #[serde(rename = "ref")]
+        r#ref: String,
+    },
+    /// Fill an input element identified by its semantic ref.
+    Fill {
+        /// Target element reference.
+        #[serde(rename = "ref")]
+        r#ref: String,
+        /// Value to enter into the element.
+        value: String,
+    },
+    /// Start or record a trace at the given path.
+    Trace {
+        /// Output path for the recorded trace.
+        path: String,
+    },
+    /// Compile a recorded trace into an executable workflow spec.
+    Compile {
+        /// Input trace file path.
+        trace: String,
+        /// Output workflow spec file path.
+        out: String,
+    },
+    /// Replay a recorded trace.
+    Replay {
+        /// Input trace file path to replay.
+        trace: String,
+    },
+    /// Query current daemon and session status.
+    Status,
+    /// Gracefully shut down the daemon.
+    Shutdown,
+}
+
+/// A line-delimited JSON response returned by the Vector daemon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonResponse {
+    /// Echoed identifier from the originating [`DaemonRequest`].
+    pub id: String,
+    /// Whether the command succeeded.
+    pub ok: bool,
+    /// Command-specific payload when `ok` is `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    /// Human-readable error message when `ok` is `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl DaemonResponse {
+    /// Construct a successful response with a JSON payload.
+    pub fn ok(id: impl Into<String>, result: serde_json::Value) -> Self {
+        Self {
+            id: id.into(),
+            ok: true,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    /// Construct an error response with a human-readable message.
+    pub fn err(id: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            ok: false,
+            result: None,
+            error: Some(message.into()),
+        }
+    }
+
+    /// Serialize this response to a single-line JSON string (without trailing newline).
+    pub fn to_json_line(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// Deserialize a response from a single JSON line.
+    pub fn from_json_line(line: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(line.trim())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn request_round_trips_all_commands() -> Result<(), serde_json::Error> {
+        let commands = vec![
+            DaemonCommand::Ping,
+            DaemonCommand::Open {
+                url: "https://example.com".to_string(),
+            },
+            DaemonCommand::Snapshot,
+            DaemonCommand::Click {
+                r#ref: "@e1".to_string(),
+            },
+            DaemonCommand::Fill {
+                r#ref: "@e2".to_string(),
+                value: "hello world".to_string(),
+            },
+            DaemonCommand::Trace {
+                path: "/tmp/trace.json".to_string(),
+            },
+            DaemonCommand::Compile {
+                trace: "/tmp/trace.json".to_string(),
+                out: "/tmp/spec.json".to_string(),
+            },
+            DaemonCommand::Replay {
+                trace: "/tmp/trace.json".to_string(),
+            },
+            DaemonCommand::Status,
+            DaemonCommand::Shutdown,
+        ];
+
+        for (idx, cmd) in commands.into_iter().enumerate() {
+            let req = DaemonRequest::with_id(format!("req-{idx}"), cmd);
+            let line = req.to_json_line()?;
+            assert!(!line.contains('\n'), "protocol frame must be single-line");
+            let decoded = DaemonRequest::from_json_line(&format!("{line}\n"))?;
+            assert_eq!(decoded, req);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn response_ok_and_err_round_trip() -> Result<(), serde_json::Error> {
+        let ok_resp = DaemonResponse::ok("abc", json!({ "pong": true }));
+        let ok_line = ok_resp.to_json_line()?;
+        assert!(!ok_line.contains("\"error\""));
+        let decoded_ok = DaemonResponse::from_json_line(&ok_line)?;
+        assert_eq!(decoded_ok, ok_resp);
+
+        let err_resp = DaemonResponse::err("def", "something went wrong");
+        let err_line = err_resp.to_json_line()?;
+        assert!(!err_line.contains("\"result\""));
+        let decoded_err = DaemonResponse::from_json_line(&err_line)?;
+        assert_eq!(decoded_err, err_resp);
+
+        Ok(())
+    }
+
+    #[test]
+    fn click_uses_ref_json_field() -> Result<(), serde_json::Error> {
+        let raw = r#"{"id":"1","command":{"op":"click","ref":"@e7"}}"#;
+        let req = DaemonRequest::from_json_line(raw)?;
+        assert_eq!(
+            req.command,
+            DaemonCommand::Click {
+                r#ref: "@e7".to_string()
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn default_socket_path_is_non_empty() {
+        assert!(!DEFAULT_SOCKET_PATH.is_empty());
+        assert!(DEFAULT_SOCKET_PATH.ends_with(".sock"));
+    }
+
+    #[test]
+    fn request_new_generates_unique_ids() {
+        let a = DaemonRequest::new(DaemonCommand::Ping);
+        let b = DaemonRequest::new(DaemonCommand::Ping);
+        assert_ne!(a.id, b.id);
+        assert!(!a.id.is_empty());
+    }
+}
