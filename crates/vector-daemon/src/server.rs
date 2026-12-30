@@ -182,6 +182,53 @@ pub fn handle_request(state: &mut DaemonState, request: DaemonRequest) -> Daemon
                 }),
             )
         }
+        DaemonCommand::Hover { r#ref } => {
+            let trimmed = r#ref.trim();
+            if trimmed.is_empty() {
+                return DaemonResponse::err(id, "ref must not be empty");
+            }
+            state.actions.push(format!("hover {trimmed}"));
+            DaemonResponse::ok(
+                id,
+                json!({
+                    "hovered": trimmed,
+                    "url": state.current_url,
+                }),
+            )
+        }
+        DaemonCommand::Select { r#ref, value } => {
+            let trimmed = r#ref.trim();
+            if trimmed.is_empty() {
+                return DaemonResponse::err(id, "ref must not be empty");
+            }
+            state.actions.push(format!("select {trimmed}={value}"));
+            DaemonResponse::ok(
+                id,
+                json!({
+                    "selected": value,
+                    "ref": trimmed,
+                    "url": state.current_url,
+                }),
+            )
+        }
+        DaemonCommand::PressKey { key } => {
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                return DaemonResponse::err(id, "key must not be empty");
+            }
+            state.actions.push(format!("press_key {trimmed}"));
+            DaemonResponse::ok(
+                id,
+                json!({
+                    "key": trimmed,
+                    "url": state.current_url,
+                }),
+            )
+        }
+        DaemonCommand::Back => {
+            state.actions.push("back".to_string());
+            DaemonResponse::ok(id, json!({ "url": state.current_url, "status": "back" }))
+        }
         DaemonCommand::Screenshot => {
             DaemonResponse::err(id, "live browser unavailable for screenshot")
         }
@@ -435,6 +482,23 @@ pub async fn handle_request_async(
                 Err(err) => DaemonResponse::err(id, err.to_string()),
             }
         }
+        DaemonCommand::Hover { r#ref } if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let ref_str = r#ref.trim().to_string();
+            if ref_str.is_empty() {
+                return DaemonResponse::err(id, "ref must not be empty");
+            }
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser.hover(&ref_str).await {
+                Ok(()) => {
+                    DaemonResponse::ok(id, json!({ "hovered": ref_str, "url": state.current_url }))
+                }
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
         DaemonCommand::Screenshot if has_live => {
             state.request_count = state.request_count.saturating_add(1);
             let id = request.id;
@@ -499,6 +563,25 @@ pub async fn handle_request_async(
                 Err(err) => DaemonResponse::err(id, err.to_string()),
             }
         }
+        DaemonCommand::Select { r#ref, value } if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let ref_str = r#ref.trim().to_string();
+            let val = value.clone();
+            if ref_str.is_empty() {
+                return DaemonResponse::err(id, "ref must not be empty");
+            }
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser.select(&ref_str, &val).await {
+                Ok(()) => DaemonResponse::ok(
+                    id,
+                    json!({ "selected": val, "ref": ref_str, "url": state.current_url }),
+                ),
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
         DaemonCommand::Wait {
             text,
             selector,
@@ -525,6 +608,38 @@ pub async fn handle_request_async(
                         "timeout_ms": timeout,
                     }),
                 ),
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::PressKey { key } if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let key_str = key.trim().to_string();
+            if key_str.is_empty() {
+                return DaemonResponse::err(id, "key must not be empty");
+            }
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser.press_key(&key_str).await {
+                Ok(()) => {
+                    DaemonResponse::ok(id, json!({ "key": key_str, "url": state.current_url }))
+                }
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::Back if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser.go_back().await {
+                Ok(url) => {
+                    state.current_url = Some(url.clone());
+                    state.actions.push("back".to_string());
+                    DaemonResponse::ok(id, json!({ "url": url, "status": "back" }))
+                }
                 Err(err) => DaemonResponse::err(id, err.to_string()),
             }
         }

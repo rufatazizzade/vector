@@ -164,6 +164,61 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "vector_hover",
+            "description": "Hover over an element identified by its semantic ref (e.g. @e1).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": {
+                        "type": "string",
+                        "description": "Semantic element ref from a snapshot."
+                    }
+                },
+                "required": ["ref"]
+            }
+        },
+        {
+            "name": "vector_select",
+            "description": "Select an option by value or visible label on a <select> element identified by its semantic ref.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": {
+                        "type": "string",
+                        "description": "Semantic element ref from a snapshot."
+                    },
+                    "value": {
+                        "type": "string",
+                        "description": "Option value or visible text label to select."
+                    }
+                },
+                "required": ["ref", "value"]
+            }
+        },
+        {
+            "name": "vector_press_key",
+            "description": "Press a keyboard key on the active page (e.g. Enter, Escape, Tab, ArrowDown).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": {
+                        "type": "string",
+                        "description": "Key name to press."
+                    }
+                },
+                "required": ["key"]
+            }
+        },
+        {
+            "name": "vector_back",
+            "description": "Navigate back in browser history.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        },
+        {
             "name": "vector_screenshot",
             "description": "Capture a PNG screenshot of the current page for visual inspection.",
             "inputSchema": {
@@ -262,6 +317,20 @@ pub fn tool_call_to_command(params: &Value) -> Result<DaemonCommand, JsonRpcErro
             let out = require_string(args, "out")?;
             Ok(DaemonCommand::Compile { trace, out })
         }
+        "vector_hover" => {
+            let r#ref = require_string(args, "ref")?;
+            Ok(DaemonCommand::Hover { r#ref })
+        }
+        "vector_select" => {
+            let r#ref = require_string(args, "ref")?;
+            let value = require_string(args, "value")?;
+            Ok(DaemonCommand::Select { r#ref, value })
+        }
+        "vector_press_key" => {
+            let key = require_string(args, "key")?;
+            Ok(DaemonCommand::PressKey { key })
+        }
+        "vector_back" => Ok(DaemonCommand::Back),
         "vector_screenshot" => Ok(DaemonCommand::Screenshot),
         "vector_telemetry" => Ok(DaemonCommand::Telemetry),
         "vector_reload" => Ok(DaemonCommand::Reload),
@@ -577,6 +646,10 @@ mod tests {
                 "vector_click",
                 "vector_fill",
                 "vector_compile",
+                "vector_hover",
+                "vector_select",
+                "vector_press_key",
+                "vector_back",
                 "vector_screenshot",
                 "vector_telemetry",
                 "vector_reload",
@@ -670,6 +743,43 @@ mod tests {
             }
         );
 
+        let hover = tool_call_to_command(&json!({
+            "name": "vector_hover",
+            "arguments": { "ref": "@e5" }
+        }))?;
+        assert_eq!(
+            hover,
+            DaemonCommand::Hover {
+                r#ref: "@e5".to_string()
+            }
+        );
+
+        let select = tool_call_to_command(&json!({
+            "name": "vector_select",
+            "arguments": { "ref": "@e6", "value": "EU" }
+        }))?;
+        assert_eq!(
+            select,
+            DaemonCommand::Select {
+                r#ref: "@e6".to_string(),
+                value: "EU".to_string()
+            }
+        );
+
+        let press_key = tool_call_to_command(&json!({
+            "name": "vector_press_key",
+            "arguments": { "key": "Enter" }
+        }))?;
+        assert_eq!(
+            press_key,
+            DaemonCommand::PressKey {
+                key: "Enter".to_string()
+            }
+        );
+
+        let back = tool_call_to_command(&json!({ "name": "vector_back" }))?;
+        assert_eq!(back, DaemonCommand::Back);
+
         let screenshot = tool_call_to_command(&json!({ "name": "vector_screenshot" }))?;
         assert_eq!(screenshot, DaemonCommand::Screenshot);
 
@@ -691,7 +801,6 @@ mod tests {
                 timeout_ms: 2500,
             }
         );
-
         Ok(())
     }
 

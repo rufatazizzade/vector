@@ -91,6 +91,27 @@ pub enum DaemonCommand {
         /// Input trace file path to replay.
         trace: String,
     },
+    /// Hover over an element identified by its semantic ref.
+    Hover {
+        /// Target element reference.
+        #[serde(rename = "ref")]
+        r#ref: String,
+    },
+    /// Select an option by value or visible label on a `<select>` element.
+    Select {
+        /// Target element reference.
+        #[serde(rename = "ref")]
+        r#ref: String,
+        /// Option value or visible text label to select.
+        value: String,
+    },
+    /// Press a keyboard key on the active page (e.g. `"Enter"`, `"Escape"`, `"Tab"`).
+    PressKey {
+        /// Key name to dispatch.
+        key: String,
+    },
+    /// Navigate back in browser history.
+    Back,
     /// Capture a PNG screenshot of the current page as base64.
     Screenshot,
     /// Drain captured network HTTP statuses, failed requests, console messages, and exceptions.
@@ -192,6 +213,17 @@ mod tests {
             DaemonCommand::Replay {
                 trace: "/tmp/trace.json".to_string(),
             },
+            DaemonCommand::Hover {
+                r#ref: "@e3".to_string(),
+            },
+            DaemonCommand::Select {
+                r#ref: "@e4".to_string(),
+                value: "opt-1".to_string(),
+            },
+            DaemonCommand::PressKey {
+                key: "Enter".to_string(),
+            },
+            DaemonCommand::Back,
             DaemonCommand::Screenshot,
             DaemonCommand::Telemetry,
             DaemonCommand::Reload,
