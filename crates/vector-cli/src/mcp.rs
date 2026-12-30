@@ -87,9 +87,21 @@ impl JsonRpcResponse {
     }
 }
 
+/// Action tools that support optional `snapshot: "none" | "diff" | "full"`.
+const SNAPSHOT_ACTION_TOOLS: &[&str] = &[
+    "vector_click",
+    "vector_fill",
+    "vector_hover",
+    "vector_select",
+    "vector_press_key",
+    "vector_back",
+    "vector_reload",
+    "vector_wait",
+];
+
 /// Return the MCP tool definitions exposed by `vector mcp`.
 pub fn tool_definitions() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "vector_open",
             "description": "Navigate the active Vector browser session to a URL.",
@@ -289,7 +301,32 @@ pub fn tool_definitions() -> Value {
                 "required": ["width", "height"]
             }
         }
-    ])
+    ]);
+
+    if let Some(arr) = tools.as_array_mut() {
+        let snapshot_prop = json!({
+            "type": "string",
+            "enum": ["none", "diff", "full"],
+            "description": "Optionally return a compact diff or full snapshot after the action completes (default: none)."
+        });
+        for tool in arr {
+            let is_action = tool
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| SNAPSHOT_ACTION_TOOLS.contains(&name));
+            if is_action {
+                if let Some(props) = tool
+                    .get_mut("inputSchema")
+                    .and_then(|s| s.get_mut("properties"))
+                    .and_then(Value::as_object_mut)
+                {
+                    props.insert("snapshot".to_string(), snapshot_prop.clone());
+                }
+            }
+        }
+    }
+
+    tools
 }
 
 /// Build the MCP `initialize` response payload.
@@ -1070,5 +1107,22 @@ mod tests {
 
         let nav = "URL: http://localhost/page2\nTitle: Page 2\n[e1] heading \"Page 2\"";
         assert_eq!(compute_snapshot_diff(prev, nav), nav);
+    }
+
+    #[test]
+    fn action_tool_schemas_advertise_optional_snapshot_param(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let defs = tool_definitions();
+        let arr = defs.as_array().ok_or("expected tools array")?;
+        for name in SNAPSHOT_ACTION_TOOLS {
+            let tool = arr
+                .iter()
+                .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
+                .ok_or_else(|| format!("missing tool {name}"))?;
+            let prop = &tool["inputSchema"]["properties"]["snapshot"];
+            assert_eq!(prop["type"], json!("string"));
+            assert_eq!(prop["enum"], json!(["none", "diff", "full"]));
+        }
+        Ok(())
     }
 }
