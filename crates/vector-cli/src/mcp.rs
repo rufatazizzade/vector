@@ -1,11 +1,18 @@
 //! Minimal MCP JSON-RPC 2.0 stdio server for the Vector browser runtime.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use vector_daemon::{DaemonClient, DaemonCommand};
+use vector_daemon::{DaemonClient, DaemonCommand, DaemonResponse};
+/// Poll interval while waiting for an auto-started daemon socket to become ready.
+const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Maximum time to wait for an auto-started daemon to accept `Status` requests.
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// MCP protocol version advertised during `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -155,6 +162,132 @@ pub fn tool_definitions() -> Value {
                 },
                 "required": ["trace", "out"]
             }
+        },
+        {
+            "name": "vector_hover",
+            "description": "Hover over an element identified by its semantic ref (e.g. @e1).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": {
+                        "type": "string",
+                        "description": "Semantic element ref from a snapshot."
+                    }
+                },
+                "required": ["ref"]
+            }
+        },
+        {
+            "name": "vector_select",
+            "description": "Select an option by value or visible label on a <select> element identified by its semantic ref.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": {
+                        "type": "string",
+                        "description": "Semantic element ref from a snapshot."
+                    },
+                    "value": {
+                        "type": "string",
+                        "description": "Option value or visible text label to select."
+                    }
+                },
+                "required": ["ref", "value"]
+            }
+        },
+        {
+            "name": "vector_press_key",
+            "description": "Press a keyboard key on the active page (e.g. Enter, Escape, Tab, ArrowDown).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": {
+                        "type": "string",
+                        "description": "Key name to press."
+                    }
+                },
+                "required": ["key"]
+            }
+        },
+        {
+            "name": "vector_back",
+            "description": "Navigate back in browser history.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        },
+        {
+            "name": "vector_screenshot",
+            "description": "Capture a PNG screenshot of the current page for visual inspection.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        },
+        {
+            "name": "vector_telemetry",
+            "description": "Drain captured network HTTP status codes, failed requests, console logs, and uncaught page exceptions since the last call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        },
+        {
+            "name": "vector_reload",
+            "description": "Reload the active page and wait for it to settle.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        },
+        {
+            "name": "vector_wait",
+            "description": "Wait for visible text, a CSS selector, or document load completion.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "Optional visible text substring to wait for."
+                    },
+                    "selector": {
+                        "type": "string",
+                        "description": "Optional CSS selector to wait for."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "description": "Maximum wait duration in milliseconds (default 5000, max 30000)."
+                    }
+                },
+                "required": []
+            }
+        },
+        {
+            "name": "vector_viewport",
+            "description": "Set the active browser viewport size (e.g. desktop 1280x720 or mobile 390x844).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "width": {
+                        "type": "integer",
+                        "description": "Viewport width in CSS pixels."
+                    },
+                    "height": {
+                        "type": "integer",
+                        "description": "Viewport height in CSS pixels."
+                    },
+                    "mobile": {
+                        "type": "boolean",
+                        "description": "Whether to emulate a mobile viewport (default false)."
+                    }
+                },
+                "required": ["width", "height"]
+            }
         }
     ])
 }
@@ -206,6 +339,65 @@ pub fn tool_call_to_command(params: &Value) -> Result<DaemonCommand, JsonRpcErro
             let out = require_string(args, "out")?;
             Ok(DaemonCommand::Compile { trace, out })
         }
+        "vector_hover" => {
+            let r#ref = require_string(args, "ref")?;
+            Ok(DaemonCommand::Hover { r#ref })
+        }
+        "vector_select" => {
+            let r#ref = require_string(args, "ref")?;
+            let value = require_string(args, "value")?;
+            Ok(DaemonCommand::Select { r#ref, value })
+        }
+        "vector_press_key" => {
+            let key = require_string(args, "key")?;
+            Ok(DaemonCommand::PressKey { key })
+        }
+        "vector_back" => Ok(DaemonCommand::Back),
+        "vector_screenshot" => Ok(DaemonCommand::Screenshot),
+        "vector_telemetry" => Ok(DaemonCommand::Telemetry),
+        "vector_reload" => Ok(DaemonCommand::Reload),
+        "vector_wait" => {
+            let text = args.get("text").and_then(Value::as_str).map(str::to_string);
+            let selector = args
+                .get("selector")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(5_000);
+            Ok(DaemonCommand::Wait {
+                text,
+                selector,
+                timeout_ms,
+            })
+        }
+        "vector_viewport" => {
+            let width = args
+                .get("width")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| JsonRpcError {
+                    code: -32602,
+                    message: "missing required positive integer argument: width".to_string(),
+                    data: None,
+                })?;
+            let height = args
+                .get("height")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| JsonRpcError {
+                    code: -32602,
+                    message: "missing required positive integer argument: height".to_string(),
+                    data: None,
+                })?;
+            let mobile = args.get("mobile").and_then(Value::as_bool).unwrap_or(false);
+            Ok(DaemonCommand::SetViewport {
+                width,
+                height,
+                mobile,
+            })
+        }
         other => Err(JsonRpcError {
             code: -32602,
             message: format!("unknown tool: {other}"),
@@ -246,10 +438,217 @@ pub fn handle_static_request(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
     Some(response)
 }
 
+/// Format a [`DaemonResponse`] as an MCP `tools/call` result payload.
+///
+/// Image payloads (e.g. from `vector_screenshot`) are returned using MCP's
+/// native `{ "type": "image", "data": "...", "mimeType": "..." }` content block.
+fn format_tool_result(daemon_resp: &DaemonResponse) -> Value {
+    if daemon_resp.ok {
+        if let Some(result) = &daemon_resp.result {
+            if let (Some(data), Some(mime_type)) = (
+                result.get("data").and_then(Value::as_str),
+                result.get("mime_type").and_then(Value::as_str),
+            ) {
+                if mime_type.starts_with("image/") {
+                    return json!({
+                        "content": [{
+                            "type": "image",
+                            "data": data,
+                            "mimeType": mime_type
+                        }],
+                        "isError": false
+                    });
+                }
+            }
+        }
+    }
+    let text = serde_json::to_string(daemon_resp)
+        .unwrap_or_else(|err| format!("{{\"ok\":false,\"error\":\"{err}\"}}"));
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": !daemon_resp.ok
+    })
+}
+
+/// Return `true` when a daemon client error indicates the daemon socket is not running.
+pub fn is_daemon_unreachable(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("connection refused")
+        || lower.contains("os error 61")
+        || lower.contains("os error 111")
+        || lower.contains("no such file or directory")
+        || lower.contains("os error 2")
+}
+
+/// Spawn `vector --socket <path> daemon start` detached and wait until it responds to `Status`.
+async fn ensure_daemon_running(client: &DaemonClient, socket_path: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|err| format!("failed to locate vector binary for daemon auto-start: {err}"))?;
+
+    let mut child = Command::new(exe)
+        .arg("--socket")
+        .arg(socket_path)
+        .arg("daemon")
+        .arg("start")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("failed to auto-start vector daemon: {err}"))?;
+
+    let deadline = Instant::now() + DAEMON_START_TIMEOUT;
+    loop {
+        if client.send(DaemonCommand::Status).await.is_ok() {
+            return Ok(());
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(format!(
+                    "vector daemon exited unexpectedly during auto-start ({status}); run `vector daemon start` to inspect errors"
+                ));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed to check auto-started vector daemon status: {err}"
+                ));
+            }
+        }
+
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for vector daemon on {} after {}s; run `vector daemon start` to inspect errors",
+                socket_path.display(),
+                DAEMON_START_TIMEOUT.as_secs()
+            ));
+        }
+
+        tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+    }
+}
+
+async fn send_with_autostart(
+    client: &DaemonClient,
+    socket_path: Option<&Path>,
+    command: DaemonCommand,
+) -> Result<DaemonResponse, String> {
+    match client.send(command.clone()).await {
+        Ok(resp) => Ok(resp),
+        Err(err) => {
+            let msg = err.to_string();
+            let Some(path) = socket_path else {
+                return Err(msg);
+            };
+            if !is_daemon_unreachable(&msg) {
+                return Err(msg);
+            }
+            ensure_daemon_running(client, path).await?;
+            client
+                .send(command)
+                .await
+                .map_err(|retry_err| retry_err.to_string())
+        }
+    }
+}
+
+/// Optional auto-snapshot mode returned after action tools (`click`, `fill`, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotMode {
+    /// Do not capture a follow-up snapshot (default).
+    None,
+    /// Return a compact line diff against the last snapshot (or full snapshot if URL changed).
+    Diff,
+    /// Return the full snapshot text after the action completes.
+    Full,
+}
+
+fn parse_snapshot_mode(params: &Value) -> SnapshotMode {
+    match params
+        .get("arguments")
+        .and_then(|a| a.get("snapshot"))
+        .and_then(Value::as_str)
+    {
+        Some("diff") => SnapshotMode::Diff,
+        Some("full") => SnapshotMode::Full,
+        _ => SnapshotMode::None,
+    }
+}
+
+fn is_action_command(cmd: &DaemonCommand) -> bool {
+    matches!(
+        cmd,
+        DaemonCommand::Click { .. }
+            | DaemonCommand::Fill { .. }
+            | DaemonCommand::Hover { .. }
+            | DaemonCommand::Select { .. }
+            | DaemonCommand::PressKey { .. }
+            | DaemonCommand::Back
+            | DaemonCommand::Reload
+            | DaemonCommand::Wait { .. }
+    )
+}
+
+/// Produce a compact diff between two rendered snapshots.
+///
+/// If the `URL:` header changed, returns `next` in full so callers always get
+/// complete context after navigation.
+pub fn compute_snapshot_diff(prev: &str, next: &str) -> String {
+    let prev_url = prev.lines().find(|l| l.starts_with("URL:"));
+    let next_url = next.lines().find(|l| l.starts_with("URL:"));
+    if prev_url != next_url {
+        return next.to_string();
+    }
+
+    let prev_set: std::collections::HashSet<&str> = prev.lines().collect();
+    let next_set: std::collections::HashSet<&str> = next.lines().collect();
+    let mut lines = Vec::new();
+    for line in prev.lines() {
+        if !next_set.contains(line) {
+            lines.push(format!("- {line}"));
+        }
+    }
+    for line in next.lines() {
+        if !prev_set.contains(line) {
+            lines.push(format!("+ {line}"));
+        }
+    }
+    if lines.is_empty() {
+        "(no changes)".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
 /// Handle any MCP JSON-RPC 2.0 request, dispatching `tools/call` to the daemon client.
+#[allow(dead_code)]
 pub async fn handle_mcp_request(
     req: &JsonRpcRequest,
     client: &DaemonClient,
+) -> Option<JsonRpcResponse> {
+    let mut last_snapshot = None;
+    handle_mcp_request_with_state(req, client, None, &mut last_snapshot).await
+}
+
+/// Handle any MCP JSON-RPC 2.0 request, lazily auto-starting the daemon on `socket_path`
+/// when `tools/call` fails because the daemon is unreachable.
+#[allow(dead_code)]
+pub async fn handle_mcp_request_with_socket(
+    req: &JsonRpcRequest,
+    client: &DaemonClient,
+    socket_path: Option<&Path>,
+) -> Option<JsonRpcResponse> {
+    let mut last_snapshot = None;
+    handle_mcp_request_with_state(req, client, socket_path, &mut last_snapshot).await
+}
+
+/// Handle any MCP JSON-RPC 2.0 request with optional daemon auto-start and
+/// cached previous snapshot state for `snapshot: "diff" | "full"` on actions.
+pub async fn handle_mcp_request_with_state(
+    req: &JsonRpcRequest,
+    client: &DaemonClient,
+    socket_path: Option<&Path>,
+    last_snapshot: &mut Option<String>,
 ) -> Option<JsonRpcResponse> {
     req.id.as_ref()?;
 
@@ -269,22 +668,55 @@ pub async fn handle_mcp_request(
         }
     };
 
-    let response = match client.send(command).await {
-        Ok(daemon_resp) => {
-            let text = serde_json::to_string(&daemon_resp)
-                .unwrap_or_else(|err| format!("{{\"ok\":false,\"error\":\"{err}\"}}"));
-            JsonRpcResponse::ok(
-                req.id.clone(),
-                json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "isError": !daemon_resp.ok
-                }),
-            )
+    let want_snapshot = parse_snapshot_mode(&req.params);
+    let capture_after = is_action_command(&command) && want_snapshot != SnapshotMode::None;
+    let is_direct_snapshot = matches!(command, DaemonCommand::Snapshot);
+
+    let response = match send_with_autostart(client, socket_path, command).await {
+        Ok(mut daemon_resp) => {
+            if daemon_resp.ok && is_direct_snapshot {
+                if let Some(text) = daemon_resp
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.get("snapshot"))
+                    .and_then(Value::as_str)
+                {
+                    *last_snapshot = Some(text.to_string());
+                }
+            } else if daemon_resp.ok && capture_after {
+                if let Ok(snap_resp) =
+                    send_with_autostart(client, socket_path, DaemonCommand::Snapshot).await
+                {
+                    if let Some(next_text) = snap_resp
+                        .result
+                        .as_ref()
+                        .and_then(|r| r.get("snapshot"))
+                        .and_then(Value::as_str)
+                    {
+                        let rendered = match (want_snapshot, last_snapshot.as_deref()) {
+                            (SnapshotMode::Diff, Some(prev)) => {
+                                compute_snapshot_diff(prev, next_text)
+                            }
+                            _ => next_text.to_string(),
+                        };
+                        *last_snapshot = Some(next_text.to_string());
+                        if let Some(Value::Object(map)) = daemon_resp.result.as_mut() {
+                            let key = if want_snapshot == SnapshotMode::Diff {
+                                "snapshot_diff"
+                            } else {
+                                "snapshot"
+                            };
+                            map.insert(key.to_string(), Value::String(rendered));
+                        }
+                    }
+                }
+            }
+            JsonRpcResponse::ok(req.id.clone(), format_tool_result(&daemon_resp))
         }
-        Err(err) => JsonRpcResponse::ok(
+        Err(err_msg) => JsonRpcResponse::ok(
             req.id.clone(),
             json!({
-                "content": [{ "type": "text", "text": err.to_string() }],
+                "content": [{ "type": "text", "text": err_msg }],
                 "isError": true
             }),
         ),
@@ -295,7 +727,9 @@ pub async fn handle_mcp_request(
 
 /// Run the MCP JSON-RPC 2.0 server loop over standard input and output.
 pub async fn run_mcp_stdio(socket_path: impl Into<PathBuf>) -> anyhow::Result<()> {
-    let client = DaemonClient::new(socket_path);
+    let socket_path = socket_path.into();
+    let client = DaemonClient::new(&socket_path);
+    let mut last_snapshot: Option<String> = None;
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
@@ -313,7 +747,10 @@ pub async fn run_mcp_stdio(socket_path: impl Into<PathBuf>) -> anyhow::Result<()
         }
 
         let maybe_response = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
-            Ok(req) => handle_mcp_request(&req, &client).await,
+            Ok(req) => {
+                handle_mcp_request_with_state(&req, &client, Some(&socket_path), &mut last_snapshot)
+                    .await
+            }
             Err(err) => Some(JsonRpcResponse::err(
                 None,
                 -32700,
@@ -386,6 +823,15 @@ mod tests {
                 "vector_click",
                 "vector_fill",
                 "vector_compile",
+                "vector_hover",
+                "vector_select",
+                "vector_press_key",
+                "vector_back",
+                "vector_screenshot",
+                "vector_telemetry",
+                "vector_reload",
+                "vector_wait",
+                "vector_viewport",
             ]
         );
 
@@ -475,6 +921,77 @@ mod tests {
             }
         );
 
+        let hover = tool_call_to_command(&json!({
+            "name": "vector_hover",
+            "arguments": { "ref": "@e5" }
+        }))?;
+        assert_eq!(
+            hover,
+            DaemonCommand::Hover {
+                r#ref: "@e5".to_string()
+            }
+        );
+
+        let select = tool_call_to_command(&json!({
+            "name": "vector_select",
+            "arguments": { "ref": "@e6", "value": "EU" }
+        }))?;
+        assert_eq!(
+            select,
+            DaemonCommand::Select {
+                r#ref: "@e6".to_string(),
+                value: "EU".to_string()
+            }
+        );
+
+        let press_key = tool_call_to_command(&json!({
+            "name": "vector_press_key",
+            "arguments": { "key": "Enter" }
+        }))?;
+        assert_eq!(
+            press_key,
+            DaemonCommand::PressKey {
+                key: "Enter".to_string()
+            }
+        );
+
+        let back = tool_call_to_command(&json!({ "name": "vector_back" }))?;
+        assert_eq!(back, DaemonCommand::Back);
+
+        let screenshot = tool_call_to_command(&json!({ "name": "vector_screenshot" }))?;
+        assert_eq!(screenshot, DaemonCommand::Screenshot);
+
+        let telemetry = tool_call_to_command(&json!({ "name": "vector_telemetry" }))?;
+        assert_eq!(telemetry, DaemonCommand::Telemetry);
+
+        let reload = tool_call_to_command(&json!({ "name": "vector_reload" }))?;
+        assert_eq!(reload, DaemonCommand::Reload);
+
+        let wait = tool_call_to_command(&json!({
+            "name": "vector_wait",
+            "arguments": { "text": "Loaded", "timeout_ms": 2500 }
+        }))?;
+        assert_eq!(
+            wait,
+            DaemonCommand::Wait {
+                text: Some("Loaded".to_string()),
+                selector: None,
+                timeout_ms: 2500,
+            }
+        );
+
+        let viewport = tool_call_to_command(&json!({
+            "name": "vector_viewport",
+            "arguments": { "width": 390, "height": 844, "mobile": true }
+        }))?;
+        assert_eq!(
+            viewport,
+            DaemonCommand::SetViewport {
+                width: 390,
+                height: 844,
+                mobile: true,
+            }
+        );
         Ok(())
     }
 
@@ -491,5 +1008,67 @@ mod tests {
             "arguments": {}
         }));
         assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn formats_image_payload_as_mcp_image_content() {
+        let daemon_resp = DaemonResponse::ok(
+            "req-1",
+            json!({
+                "mime_type": "image/png",
+                "data": "iVBORw0KGgo="
+            }),
+        );
+        let formatted = format_tool_result(&daemon_resp);
+        assert_eq!(formatted["isError"], json!(false));
+        assert_eq!(formatted["content"][0]["type"], json!("image"));
+        assert_eq!(formatted["content"][0]["mimeType"], json!("image/png"));
+        assert_eq!(formatted["content"][0]["data"], json!("iVBORw0KGgo="));
+    }
+
+    #[test]
+    fn detects_unreachable_daemon_errors() {
+        assert!(is_daemon_unreachable(
+            "daemon I/O error: Connection refused (os error 61)"
+        ));
+        assert!(is_daemon_unreachable(
+            "daemon I/O error: connection refused (os error 111)"
+        ));
+        assert!(is_daemon_unreachable(
+            "daemon I/O error: No such file or directory (os error 2)"
+        ));
+        assert!(!is_daemon_unreachable("navigation timed out after 30s"));
+        assert!(!is_daemon_unreachable("invalid ref: @e99"));
+    }
+
+    #[test]
+    fn parses_snapshot_mode_and_computes_compact_diff() {
+        assert_eq!(
+            parse_snapshot_mode(&json!({ "name": "vector_click", "arguments": { "ref": "@e1" } })),
+            SnapshotMode::None
+        );
+        assert_eq!(
+            parse_snapshot_mode(
+                &json!({ "name": "vector_click", "arguments": { "ref": "@e1", "snapshot": "diff" } })
+            ),
+            SnapshotMode::Diff
+        );
+        assert_eq!(
+            parse_snapshot_mode(
+                &json!({ "name": "vector_click", "arguments": { "ref": "@e1", "snapshot": "full" } })
+            ),
+            SnapshotMode::Full
+        );
+
+        let prev =
+            "URL: http://localhost/\nTitle: Home\n[e1] button \"Load\"\n[e2] text \"Waiting\"";
+        let next = "URL: http://localhost/\nTitle: Home\n[e1] button \"Load\"\n[e2] text \"Ready\"";
+        let diff = compute_snapshot_diff(prev, next);
+        assert_eq!(diff, "- [e2] text \"Waiting\"\n+ [e2] text \"Ready\"");
+
+        assert_eq!(compute_snapshot_diff(prev, prev), "(no changes)");
+
+        let nav = "URL: http://localhost/page2\nTitle: Page 2\n[e1] heading \"Page 2\"";
+        assert_eq!(compute_snapshot_diff(prev, nav), nav);
     }
 }

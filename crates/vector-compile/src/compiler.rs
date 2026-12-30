@@ -35,6 +35,37 @@ pub fn compile_trace(
 
     let _ = writeln!(out, "test('{title}', async ({{ page }}) => {{");
 
+    let track_console = trace.steps.iter().any(|s| {
+        matches!(
+            s.operation,
+            TraceOperation::Assert {
+                assertion: TraceAssertion::NoConsoleErrors
+            }
+        )
+    });
+    let track_network = trace.steps.iter().any(|s| {
+        matches!(
+            s.operation,
+            TraceOperation::Assert {
+                assertion: TraceAssertion::NoFailedRequests
+            }
+        )
+    });
+    if track_console {
+        let _ = writeln!(out, "  const consoleErrors: string[] = [];");
+        let _ = writeln!(
+            out,
+            "  page.on('console', (msg) => {{ if (msg.type() === 'error') consoleErrors.push(msg.text()); }});"
+        );
+    }
+    if track_network {
+        let _ = writeln!(out, "  const failedResponses: string[] = [];");
+        let _ = writeln!(
+            out,
+            "  page.on('response', (res) => {{ if (res.status() >= 400) failedResponses.push(`${{res.status()}} ${{res.url()}}`); }});"
+        );
+    }
+
     for (index, step) in trace.steps.iter().enumerate() {
         compile_step(&mut out, index, step, options)?;
     }
@@ -111,7 +142,7 @@ fn compile_operation(
 ) -> Result<(), CompileError> {
     match &step.operation {
         TraceOperation::Navigate { url } => {
-            let _ = writeln!(out, "  await page.goto('{}');", escape_ts_string(url));
+            let _ = writeln!(out, "  await page.goto({});", format_ts_value(url));
         }
         TraceOperation::Click { button } => {
             let loc = require_locator(step, index, "click", options.prefer_testid)?;
@@ -148,9 +179,9 @@ fn compile_operation(
             let loc = require_locator(step, index, "fill", options.prefer_testid)?;
             let _ = writeln!(
                 out,
-                "  await {}.fill('{}');",
+                "  await {}.fill({});",
                 loc.to_playwright_ts(),
-                escape_ts_string(value)
+                format_ts_value(value)
             );
         }
         TraceOperation::Type { text, clear_first } => {
@@ -161,8 +192,8 @@ fn compile_operation(
             }
             let _ = writeln!(
                 out,
-                "  await {rendered}.pressSequentially('{}');",
-                escape_ts_string(text)
+                "  await {rendered}.pressSequentially({});",
+                format_ts_value(text)
             );
         }
         TraceOperation::Select { values } => {
@@ -347,14 +378,16 @@ fn compile_assertion(out: &mut String, assertion: &TraceAssertion, options: &Com
             }
         }
         TraceAssertion::NoConsoleErrors => {
-            if options.include_comments {
-                let _ = writeln!(out, "  // Verify no console errors occurred");
-            }
+            let _ = writeln!(
+                out,
+                "  await {expect_fn}(consoleErrors, 'no console errors').toEqual([]);"
+            );
         }
         TraceAssertion::NoFailedRequests => {
-            if options.include_comments {
-                let _ = writeln!(out, "  // Verify no failed network requests occurred");
-            }
+            let _ = writeln!(
+                out,
+                "  await {expect_fn}(failedResponses, 'no failed HTTP responses').toEqual([]);"
+            );
         }
         TraceAssertion::Custom { description } => {
             if options.include_comments {
@@ -392,6 +425,22 @@ pub fn select_locator(
         }
     }
     locators.iter().min_by_key(|l| l.priority())
+}
+
+/// Formats a trace value as either a Playwright `process.env.<VAR> ?? ''` expression
+/// (when written as `${VAR}` with a valid env-var identifier) or a single-quoted TS string.
+pub fn format_ts_value(value: &str) -> String {
+    if let Some(var_name) = value.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        let valid_ident = !var_name.is_empty()
+            && var_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !var_name.as_bytes()[0].is_ascii_digit();
+        if valid_ident {
+            return format!("process.env.{var_name} ?? ''");
+        }
+    }
+    format!("'{}'", escape_ts_string(value))
 }
 
 /// Escapes a string for safe inclusion inside single-quoted TypeScript string literals.

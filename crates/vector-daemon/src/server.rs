@@ -182,6 +182,111 @@ pub fn handle_request(state: &mut DaemonState, request: DaemonRequest) -> Daemon
                 }),
             )
         }
+        DaemonCommand::Hover { r#ref } => {
+            let trimmed = r#ref.trim();
+            if trimmed.is_empty() {
+                return DaemonResponse::err(id, "ref must not be empty");
+            }
+            state.actions.push(format!("hover {trimmed}"));
+            DaemonResponse::ok(
+                id,
+                json!({
+                    "hovered": trimmed,
+                    "url": state.current_url,
+                }),
+            )
+        }
+        DaemonCommand::Select { r#ref, value } => {
+            let trimmed = r#ref.trim();
+            if trimmed.is_empty() {
+                return DaemonResponse::err(id, "ref must not be empty");
+            }
+            state.actions.push(format!("select {trimmed}={value}"));
+            DaemonResponse::ok(
+                id,
+                json!({
+                    "selected": value,
+                    "ref": trimmed,
+                    "url": state.current_url,
+                }),
+            )
+        }
+        DaemonCommand::PressKey { key } => {
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                return DaemonResponse::err(id, "key must not be empty");
+            }
+            state.actions.push(format!("press_key {trimmed}"));
+            DaemonResponse::ok(
+                id,
+                json!({
+                    "key": trimmed,
+                    "url": state.current_url,
+                }),
+            )
+        }
+        DaemonCommand::Back => {
+            state.actions.push("back".to_string());
+            DaemonResponse::ok(id, json!({ "url": state.current_url, "status": "back" }))
+        }
+        DaemonCommand::Screenshot => {
+            DaemonResponse::err(id, "live browser unavailable for screenshot")
+        }
+        DaemonCommand::Telemetry => DaemonResponse::ok(
+            id,
+            json!({
+                "console": [],
+                "exceptions": [],
+                "network": [],
+                "next_seq": 0,
+                "summary": {
+                    "network_count": 0,
+                    "failed_request_count": 0,
+                    "http_error_count": 0,
+                    "console_error_count": 0,
+                    "exception_count": 0,
+                }
+            }),
+        ),
+        DaemonCommand::Reload => {
+            state.actions.push("reload".to_string());
+            DaemonResponse::ok(
+                id,
+                json!({ "url": state.current_url, "status": "reloaded" }),
+            )
+        }
+        DaemonCommand::Wait {
+            text,
+            selector,
+            timeout_ms,
+        } => {
+            state.actions.push("wait".to_string());
+            DaemonResponse::ok(
+                id,
+                json!({
+                    "ready": true,
+                    "text": text,
+                    "selector": selector,
+                    "timeout_ms": timeout_ms,
+                }),
+            )
+        }
+        DaemonCommand::SetViewport {
+            width,
+            height,
+            mobile,
+        } => {
+            if width == 0 || height == 0 {
+                return DaemonResponse::err(id, "viewport width and height must be positive");
+            }
+            state.actions.push(format!("viewport {width}x{height}"));
+            DaemonResponse::ok(
+                id,
+                json!({
+                    "viewport": { "width": width, "height": height, "mobile": mobile },
+                }),
+            )
+        }
         DaemonCommand::Status => DaemonResponse::ok(
             id,
             json!({
@@ -220,8 +325,9 @@ pub async fn handle_request_async(
             let Some(browser) = state.browser.as_mut() else {
                 return DaemonResponse::err(id, "live browser unavailable");
             };
-            match browser.navigate(&target_url).await {
-                Ok(final_url) => {
+            match browser.navigate_with_info(&target_url).await {
+                Ok(info) => {
+                    let final_url = info.url;
                     state.current_url = Some(final_url.clone());
                     state.actions.push(format!("open {final_url}"));
                     record_trace_step(
@@ -235,7 +341,15 @@ pub async fn handle_request_async(
                         &final_url,
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                     );
-                    DaemonResponse::ok(id, json!({ "url": final_url, "status": "opened" }))
+                    DaemonResponse::ok(
+                        id,
+                        json!({
+                            "url": final_url,
+                            "status": "opened",
+                            "http_status": info.http_status,
+                            "redirects": info.redirects,
+                        }),
+                    )
                 }
                 Err(err) => DaemonResponse::err(id, err.to_string()),
             }
@@ -249,9 +363,21 @@ pub async fn handle_request_async(
             match browser.snapshot_text().await {
                 Ok(text) => {
                     let url = browser.last_snapshot().map(|s| s.url.clone());
+                    let viewport = browser
+                        .viewport()
+                        .await
+                        .ok()
+                        .map(|(w, h)| json!({ "width": w, "height": h }));
                     state.current_url.clone_from(&url);
                     state.last_snapshot = Some(text.clone());
-                    DaemonResponse::ok(id, json!({ "url": url, "snapshot": text }))
+                    DaemonResponse::ok(
+                        id,
+                        json!({
+                            "url": url,
+                            "snapshot": text,
+                            "viewport": viewport,
+                        }),
+                    )
                 }
                 Err(err) => DaemonResponse::err(id, err.to_string()),
             }
@@ -363,10 +489,11 @@ pub async fn handle_request_async(
             if let Some(writer) = state.trace_writer.as_mut() {
                 let _ = writer.flush();
             }
-            let doc = match read_trace_jsonl(trace) {
+            let mut doc = match read_trace_jsonl(trace) {
                 Ok(d) => d,
                 Err(err) => return DaemonResponse::err(id, err.to_string()),
             };
+            let redacted_secrets = vector_trace::redact_trace_secrets(&mut doc);
             let spec = match compile_trace(&doc, &CompileOptions::default()) {
                 Ok(s) => s,
                 Err(err) => return DaemonResponse::err(id, err.to_string()),
@@ -376,7 +503,13 @@ pub async fn handle_request_async(
             }
             DaemonResponse::ok(
                 id,
-                json!({ "trace": trace, "out": out, "steps": doc.steps.len(), "status": "compiled" }),
+                json!({
+                    "trace": trace,
+                    "out": out,
+                    "steps": doc.steps.len(),
+                    "redacted_secrets": redacted_secrets,
+                    "status": "compiled"
+                }),
             )
         }
         DaemonCommand::Replay { trace } => {
@@ -392,6 +525,212 @@ pub async fn handle_request_async(
                 ),
                 Err(err) => DaemonResponse::err(id, err.to_string()),
             }
+        }
+        DaemonCommand::Hover { r#ref } if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let ref_str = r#ref.trim().to_string();
+            if ref_str.is_empty() {
+                return DaemonResponse::err(id, "ref must not be empty");
+            }
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser.hover(&ref_str).await {
+                Ok(()) => {
+                    DaemonResponse::ok(id, json!({ "hovered": ref_str, "url": state.current_url }))
+                }
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::Screenshot if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let Some(browser) = state.browser.as_ref() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser.capture_screenshot_base64().await {
+                Ok(data) => {
+                    DaemonResponse::ok(id, json!({ "mime_type": "image/png", "data": data }))
+                }
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::Telemetry if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            let snap = browser.drain_telemetry().await;
+            let failed_request_count = snap.network.iter().filter(|n| n.failed).count();
+            let http_error_count = snap
+                .network
+                .iter()
+                .filter(|n| n.status.is_some_and(|s| s >= 400))
+                .count();
+            let console_error_count = snap
+                .console
+                .iter()
+                .filter(|c| matches!(c.level, vector_browser::ConsoleLevel::Error))
+                .count();
+            let exception_count = snap.exceptions.len();
+            DaemonResponse::ok(
+                id,
+                json!({
+                    "console": snap.console,
+                    "exceptions": snap.exceptions,
+                    "network": snap.network,
+                    "next_seq": snap.next_seq,
+                    "summary": {
+                        "network_count": snap.network.len(),
+                        "failed_request_count": failed_request_count,
+                        "http_error_count": http_error_count,
+                        "console_error_count": console_error_count,
+                        "exception_count": exception_count,
+                    }
+                }),
+            )
+        }
+        DaemonCommand::Reload if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser.reload().await {
+                Ok(url) => {
+                    state.current_url = Some(url.clone());
+                    state.actions.push("reload".to_string());
+                    DaemonResponse::ok(id, json!({ "url": url, "status": "reloaded" }))
+                }
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::Select { r#ref, value } if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let ref_str = r#ref.trim().to_string();
+            let val = value.clone();
+            if ref_str.is_empty() {
+                return DaemonResponse::err(id, "ref must not be empty");
+            }
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser.select(&ref_str, &val).await {
+                Ok(()) => DaemonResponse::ok(
+                    id,
+                    json!({ "selected": val, "ref": ref_str, "url": state.current_url }),
+                ),
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::Wait {
+            text,
+            selector,
+            timeout_ms,
+        } if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let txt = text.clone();
+            let sel = selector.clone();
+            let timeout = *timeout_ms;
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser
+                .wait_for(txt.as_deref(), sel.as_deref(), timeout)
+                .await
+            {
+                Ok(()) => DaemonResponse::ok(
+                    id,
+                    json!({
+                        "ready": true,
+                        "text": txt,
+                        "selector": sel,
+                        "timeout_ms": timeout,
+                    }),
+                ),
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::PressKey { key } if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let key_str = key.trim().to_string();
+            if key_str.is_empty() {
+                return DaemonResponse::err(id, "key must not be empty");
+            }
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser.press_key(&key_str).await {
+                Ok(()) => {
+                    DaemonResponse::ok(id, json!({ "key": key_str, "url": state.current_url }))
+                }
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::Back if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser.go_back().await {
+                Ok(url) => {
+                    state.current_url = Some(url.clone());
+                    state.actions.push("back".to_string());
+                    DaemonResponse::ok(id, json!({ "url": url, "status": "back" }))
+                }
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::SetViewport {
+            width,
+            height,
+            mobile,
+        } if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let (w, h, m) = (*width, *height, *mobile);
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser.set_viewport(w, h, m).await {
+                Ok(()) => DaemonResponse::ok(
+                    id,
+                    json!({
+                        "viewport": { "width": w, "height": h, "mobile": m },
+                    }),
+                ),
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::Status if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let viewport = match state.browser.as_ref() {
+                Some(b) => b
+                    .viewport()
+                    .await
+                    .ok()
+                    .map(|(w, h)| json!({ "width": w, "height": h })),
+                None => None,
+            };
+            DaemonResponse::ok(
+                id,
+                json!({
+                    "running": true,
+                    "url": state.current_url,
+                    "active_trace": state.active_trace,
+                    "request_count": state.request_count,
+                    "action_count": state.actions.len(),
+                    "shutdown_requested": state.shutdown_requested,
+                    "viewport": viewport,
+                }),
+            )
         }
         DaemonCommand::Shutdown => {
             state.request_count = state.request_count.saturating_add(1);

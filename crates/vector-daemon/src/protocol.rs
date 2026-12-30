@@ -3,6 +3,10 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+fn default_wait_timeout_ms() -> u64 {
+    5_000
+}
+
 /// Default Unix domain socket path for the Vector daemon.
 pub const DEFAULT_SOCKET_PATH: &str = "/tmp/vector-daemon.sock";
 
@@ -87,6 +91,55 @@ pub enum DaemonCommand {
         /// Input trace file path to replay.
         trace: String,
     },
+    /// Hover over an element identified by its semantic ref.
+    Hover {
+        /// Target element reference.
+        #[serde(rename = "ref")]
+        r#ref: String,
+    },
+    /// Select an option by value or visible label on a `<select>` element.
+    Select {
+        /// Target element reference.
+        #[serde(rename = "ref")]
+        r#ref: String,
+        /// Option value or visible text label to select.
+        value: String,
+    },
+    /// Press a keyboard key on the active page (e.g. `"Enter"`, `"Escape"`, `"Tab"`).
+    PressKey {
+        /// Key name to dispatch.
+        key: String,
+    },
+    /// Navigate back in browser history.
+    Back,
+    /// Capture a PNG screenshot of the current page as base64.
+    Screenshot,
+    /// Drain captured network HTTP statuses, failed requests, console messages, and exceptions.
+    Telemetry,
+    /// Reload the active page.
+    Reload,
+    /// Wait for visible text, a CSS selector, or page load completion.
+    Wait {
+        /// Optional visible text substring to wait for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        /// Optional CSS selector to wait for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<String>,
+        /// Maximum time to wait in milliseconds.
+        #[serde(default = "default_wait_timeout_ms")]
+        timeout_ms: u64,
+    },
+    /// Override the active viewport size (e.g. desktop vs mobile testing).
+    SetViewport {
+        /// Viewport width in CSS pixels.
+        width: u32,
+        /// Viewport height in CSS pixels.
+        height: u32,
+        /// Whether to emulate a mobile viewport.
+        #[serde(default)]
+        mobile: bool,
+    },
     /// Query current daemon and session status.
     Status,
     /// Gracefully shut down the daemon.
@@ -169,6 +222,30 @@ mod tests {
             },
             DaemonCommand::Replay {
                 trace: "/tmp/trace.json".to_string(),
+            },
+            DaemonCommand::Hover {
+                r#ref: "@e3".to_string(),
+            },
+            DaemonCommand::Select {
+                r#ref: "@e4".to_string(),
+                value: "opt-1".to_string(),
+            },
+            DaemonCommand::PressKey {
+                key: "Enter".to_string(),
+            },
+            DaemonCommand::Back,
+            DaemonCommand::Screenshot,
+            DaemonCommand::Telemetry,
+            DaemonCommand::Reload,
+            DaemonCommand::Wait {
+                text: Some("Ready".to_string()),
+                selector: None,
+                timeout_ms: 3_000,
+            },
+            DaemonCommand::SetViewport {
+                width: 390,
+                height: 844,
+                mobile: true,
             },
             DaemonCommand::Status,
             DaemonCommand::Shutdown,

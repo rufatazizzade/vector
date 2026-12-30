@@ -16,12 +16,84 @@ use vector_browser::{
     BrowserError, BrowserProcess, ConsoleEntry, ConsoleLevel, LaunchConfig, NetworkEntry,
     PageException, TelemetryBuffer, TelemetrySnapshot,
 };
-use vector_cdp::domains::{accessibility, dom, dom_snapshot, network, page, runtime, target};
+use vector_cdp::domains::{
+    accessibility, dom, dom_snapshot, emulation, input, network, page, runtime, target,
+};
 use vector_cdp::{BackendNodeId, CdpClient, CdpError, SessionId, TargetId};
 use vector_dom::{
     format_snapshot, BoundingBox, ElementRef, NodeState, RawNodeInput, SemanticRole,
     SemanticSnapshot, SnapshotBuilder, SnapshotBuilderConfig,
 };
+
+fn map_key_spec(key: &str) -> (Option<String>, Option<i64>, Option<String>) {
+    match key {
+        "Enter" => (Some("Enter".to_string()), Some(13), Some("\r".to_string())),
+        "Tab" => (Some("Tab".to_string()), Some(9), None),
+        "Escape" | "Esc" => (Some("Escape".to_string()), Some(27), None),
+        "Backspace" => (Some("Backspace".to_string()), Some(8), None),
+        "Delete" => (Some("Delete".to_string()), Some(46), None),
+        "ArrowUp" => (Some("ArrowUp".to_string()), Some(38), None),
+        "ArrowDown" => (Some("ArrowDown".to_string()), Some(40), None),
+        "ArrowLeft" => (Some("ArrowLeft".to_string()), Some(37), None),
+        "ArrowRight" => (Some("ArrowRight".to_string()), Some(39), None),
+        " " | "Space" => (Some("Space".to_string()), Some(32), Some(" ".to_string())),
+        single if single.chars().count() == 1 => (None, None, Some(single.to_string())),
+        _ => (None, None, None),
+    }
+}
+
+const MAX_SNAPSHOT_DEPTH: usize = 12;
+
+fn is_structural_indent_role(role: &str) -> bool {
+    let r = SemanticRole::from_ax_role(role);
+    !matches!(
+        r,
+        SemanticRole::Document
+            | SemanticRole::Generic
+            | SemanticRole::Presentation
+            | SemanticRole::None
+    )
+}
+
+/// Compute compact visual indentation depth for each AX node, skipping
+/// ignored nodes and empty `generic`/`none`/`document` wrapper ancestors.
+fn compute_ax_depths(nodes: &[accessibility::AxNode]) -> HashMap<String, usize> {
+    let meta: HashMap<&str, (Option<&str>, bool)> = nodes
+        .iter()
+        .map(|n| {
+            let role = n
+                .role
+                .as_ref()
+                .and_then(|v| v.value.as_ref())
+                .and_then(|v| v.as_str())
+                .unwrap_or("generic");
+            let counts = !n.ignored && is_structural_indent_role(role);
+            (n.node_id.as_str(), (n.parent_id.as_deref(), counts))
+        })
+        .collect();
+
+    let mut depths = HashMap::with_capacity(nodes.len());
+    for node in nodes {
+        let mut depth: usize = 0;
+        let mut cur = node.parent_id.as_deref();
+        let mut hops = 0usize;
+        while let Some(parent_id) = cur {
+            if hops >= 128 || depth >= MAX_SNAPSHOT_DEPTH {
+                break;
+            }
+            hops += 1;
+            let Some(&(next_parent, counts)) = meta.get(parent_id) else {
+                break;
+            };
+            if counts {
+                depth += 1;
+            }
+            cur = next_parent;
+        }
+        depths.insert(node.node_id.clone(), depth);
+    }
+    depths
+}
 
 /// Errors produced by [`LiveBrowser`].
 #[derive(Debug, Error)]
@@ -181,6 +253,79 @@ struct ProbePayload {
     height: f64,
 }
 
+/// Document HTTP status and redirect hops captured during a navigation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NavigationInfo {
+    /// Final destination URL after any redirects.
+    pub url: String,
+    /// HTTP status code of the final document response, if observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// Ordered redirect hops (`3xx`) observed prior to the final document response.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirects: Vec<RedirectHop>,
+}
+
+/// Single HTTP redirect hop captured from CDP `Network.requestWillBeSent`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RedirectHop {
+    /// HTTP status code of the redirect response (e.g. `301`, `302`, `307`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// Redirect source URL.
+    pub url: String,
+}
+
+#[derive(Debug, Default)]
+struct NavTracker {
+    http_status: Option<u16>,
+    redirects: Vec<RedirectHop>,
+}
+
+impl NavTracker {
+    fn reset(&mut self) {
+        self.http_status = None;
+        self.redirects.clear();
+    }
+
+    fn record_event(&mut self, method: &str, params: &serde_json::Value) {
+        let is_document = params
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|t| t == "Document");
+        if !is_document {
+            return;
+        }
+        match method {
+            "Network.requestWillBeSent" => {
+                if let Some(redirect) = params.get("redirectResponse") {
+                    let status = redirect
+                        .get("status")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|s| u16::try_from(s).ok());
+                    if let Some(url) = redirect.get("url").and_then(serde_json::Value::as_str) {
+                        self.redirects.push(RedirectHop {
+                            status,
+                            url: url.to_string(),
+                        });
+                    }
+                }
+            }
+            "Network.responseReceived" => {
+                if let Some(status) = params
+                    .get("response")
+                    .and_then(|r| r.get("status"))
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|s| u16::try_from(s).ok())
+                {
+                    self.http_status = Some(status);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Live headless/headful Chromium session controlled directly over CDP.
 #[derive(Debug)]
 pub struct LiveBrowser {
@@ -192,6 +337,7 @@ pub struct LiveBrowser {
     last_snapshot: Option<SemanticSnapshot>,
     telemetry: Arc<Mutex<TelemetryBuffer>>,
     telemetry_cursor: u64,
+    nav_tracker: Arc<Mutex<NavTracker>>,
     telemetry_task: Option<JoinHandle<()>>,
 }
 
@@ -222,6 +368,8 @@ impl LiveBrowser {
 
         let telemetry = Arc::new(Mutex::new(TelemetryBuffer::default()));
         let telemetry_bg = Arc::clone(&telemetry);
+        let nav_tracker = Arc::new(Mutex::new(NavTracker::default()));
+        let nav_tracker_bg = Arc::clone(&nav_tracker);
         let mut events = client.subscribe_events();
         let watched_session = session_id.clone();
         let telemetry_task = tokio::spawn(async move {
@@ -236,8 +384,15 @@ impl LiveBrowser {
                         .map_or(0, |d| d.as_millis()),
                 )
                 .unwrap_or(u64::MAX);
+                let method = evt.method.as_str();
+                if matches!(
+                    method,
+                    "Network.requestWillBeSent" | "Network.responseReceived"
+                ) {
+                    nav_tracker_bg.lock().await.record_event(method, &params);
+                }
                 let mut buf = telemetry_bg.lock().await;
-                match evt.method.as_str() {
+                match method {
                     "Runtime.consoleAPICalled" => {
                         let level_str =
                             params.get("type").and_then(|v| v.as_str()).unwrap_or("log");
@@ -356,6 +511,7 @@ impl LiveBrowser {
             last_snapshot: None,
             telemetry,
             telemetry_cursor: 0,
+            nav_tracker,
             telemetry_task: Some(telemetry_task),
         })
     }
@@ -406,9 +562,72 @@ impl LiveBrowser {
         self.current_url().await
     }
 
+    /// Navigates to `url` and returns the final URL along with the document HTTP status
+    /// code and any `3xx` redirect hops observed during navigation.
+    pub async fn navigate_with_info(&mut self, url: &str) -> Result<NavigationInfo, RuntimeError> {
+        self.nav_tracker.lock().await.reset();
+        let final_url = self.navigate(url).await?;
+        let tracker = self.nav_tracker.lock().await;
+        Ok(NavigationInfo {
+            url: final_url,
+            http_status: tracker.http_status,
+            redirects: tracker.redirects.clone(),
+        })
+    }
+
     /// Returns the current page URL.
     pub async fn current_url(&self) -> Result<String, RuntimeError> {
         self.eval_string("window.location.href").await
+    }
+
+    /// Reloads the current page and waits for `readyState` to settle.
+    pub async fn reload(&mut self) -> Result<String, RuntimeError> {
+        let _ = self.eval_string("window.location.reload(); 'ok'").await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(state) = self.eval_string("document.readyState").await {
+                if state == "complete" || state == "interactive" {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.current_url().await
+    }
+
+    /// Waits for visible text, a CSS selector, or `document.readyState === 'complete'`.
+    pub async fn wait_for(
+        &mut self,
+        text: Option<&str>,
+        selector: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<(), RuntimeError> {
+        let clamped_ms = timeout_ms.clamp(100, 30_000);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(clamped_ms);
+
+        let expr = if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
+            let encoded = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".to_string());
+            format!("Boolean(document.querySelector({encoded})) ? 'ready' : 'pending'")
+        } else if let Some(txt) = text.filter(|s| !s.is_empty()) {
+            let encoded = serde_json::to_string(txt).unwrap_or_else(|_| "\"\"".to_string());
+            format!("((document.body && document.body.innerText) || '').includes({encoded}) ? 'ready' : 'pending'")
+        } else {
+            "document.readyState === 'complete' ? 'ready' : 'pending'".to_string()
+        };
+
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(status) = self.eval_string(&expr).await {
+                if status == "ready" {
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        Err(RuntimeError::JavaScript(format!(
+            "timed out after {clamped_ms}ms waiting for page condition"
+        )))
     }
 
     /// Returns the current page title.
@@ -436,6 +655,7 @@ impl LiveBrowser {
         let frame_id = self.target_id.as_str().to_string();
         let session_str = self.session_id.as_str().to_string();
 
+        let ax_depths = compute_ax_depths(&ax.nodes);
         let mut interactive_ids: HashSet<i64> = HashSet::new();
         let mut raw_nodes: Vec<RawNodeInput> = ax
             .nodes
@@ -445,6 +665,7 @@ impl LiveBrowser {
                 if node.ignored {
                     return None;
                 }
+                let depth = ax_depths.get(&node.node_id).copied().unwrap_or(0);
                 let backend_node_id = node.backend_dom_node_id?.as_i64();
                 let role_str = node
                     .role
@@ -475,6 +696,12 @@ impl LiveBrowser {
                 let mut disabled = false;
                 let mut focused = false;
                 let mut checked = None;
+                let mut selected = None;
+                let mut expanded = None;
+                let mut required = false;
+                let mut readonly = false;
+                let mut invalid = false;
+                let mut level = None;
                 if let Some(props) = node.properties {
                     for prop in props {
                         let b = prop
@@ -482,16 +709,36 @@ impl LiveBrowser {
                             .value
                             .as_ref()
                             .and_then(serde_json::Value::as_bool);
+                        let tri = prop.value.value.as_ref().and_then(|v| match v {
+                            serde_json::Value::Bool(flag) => Some(*flag),
+                            serde_json::Value::String(s) if s == "true" => Some(true),
+                            serde_json::Value::String(s) if s == "false" => Some(false),
+                            _ => None,
+                        });
                         match prop.name.as_str() {
                             "disabled" => disabled = b.unwrap_or(false),
                             "focused" => focused = b.unwrap_or(false),
-                            "checked" => {
-                                checked = prop.value.value.as_ref().and_then(|v| match v {
-                                    serde_json::Value::Bool(flag) => Some(*flag),
-                                    serde_json::Value::String(s) if s == "true" => Some(true),
-                                    serde_json::Value::String(s) if s == "false" => Some(false),
-                                    _ => None,
+                            "checked" => checked = tri,
+                            "selected" => selected = tri,
+                            "expanded" => expanded = tri,
+                            "required" => required = b.unwrap_or(false),
+                            "readonly" => readonly = b.unwrap_or(false),
+                            "invalid" => {
+                                invalid = prop.value.value.as_ref().is_some_and(|v| match v {
+                                    serde_json::Value::Bool(flag) => *flag,
+                                    serde_json::Value::String(s) => {
+                                        !s.is_empty() && !s.eq_ignore_ascii_case("false")
+                                    }
+                                    _ => false,
                                 });
+                            }
+                            "level" => {
+                                level = prop
+                                    .value
+                                    .value
+                                    .as_ref()
+                                    .and_then(serde_json::Value::as_u64)
+                                    .and_then(|n| u8::try_from(n).ok());
                             }
                             _ => {}
                         }
@@ -509,11 +756,17 @@ impl LiveBrowser {
                         enabled: !disabled,
                         focused,
                         checked,
-                        ..NodeState::default()
+                        selected,
+                        expanded,
+                        required,
+                        readonly,
+                        invalid,
+                        level,
                     },
                     ignored: false,
                     visible: true,
                     opacity: Some(1.0),
+                    depth,
                     ..RawNodeInput::default()
                 })
             })
@@ -686,6 +939,133 @@ impl LiveBrowser {
             None,
         )
         .await?;
+        Ok(())
+    }
+
+    /// Selects an option by value or visible label on a `<select>` element referenced by `ref_id`.
+    pub async fn select(&mut self, ref_id: &str, value: &str) -> Result<(), RuntimeError> {
+        let object_id = self.resolve_ref(ref_id).await?;
+        let arg = runtime::CallArgument {
+            value: Some(serde_json::Value::String(value.to_string())),
+            ..runtime::CallArgument::default()
+        };
+        self.call_on_object(
+            &object_id,
+            "function(target) { \
+                if (!this || this.tagName?.toLowerCase() !== 'select') { \
+                    throw new Error('target element is not a <select>'); \
+                } \
+                const options = Array.from(this.options || []); \
+                const opt = options.find(o => o.value === target || (o.textContent || '').trim() === target); \
+                if (!opt) { \
+                    throw new Error('option not found: ' + target); \
+                } \
+                this.scrollIntoView({ block: 'center' }); \
+                this.value = opt.value; \
+                this.dispatchEvent(new Event('input', { bubbles: true })); \
+                this.dispatchEvent(new Event('change', { bubbles: true })); \
+                return true; \
+            }",
+            Some(vec![arg]),
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(())
+    }
+
+    /// Dispatches a keyboard key press (`KeyDown` + `KeyUp`) to the active page.
+    pub async fn press_key(&mut self, key: &str) -> Result<(), RuntimeError> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return Err(RuntimeError::JavaScript(
+                "key must not be empty".to_string(),
+            ));
+        }
+        let (code, vk, text) = map_key_spec(trimmed);
+        let key_down = input::DispatchKeyEventParams {
+            event_type: input::KeyEventType::KeyDown,
+            modifiers: None,
+            timestamp: None,
+            text: text.clone(),
+            unmodified_text: text,
+            key_identifier: None,
+            code: code.clone(),
+            key: Some(trimmed.to_string()),
+            windows_virtual_key_code: vk,
+            native_virtual_key_code: vk,
+            auto_repeat: None,
+            is_keypad: None,
+            is_system_key: None,
+        };
+        let key_up = input::DispatchKeyEventParams {
+            event_type: input::KeyEventType::KeyUp,
+            modifiers: None,
+            timestamp: None,
+            text: None,
+            unmodified_text: None,
+            key_identifier: None,
+            code,
+            key: Some(trimmed.to_string()),
+            windows_virtual_key_code: vk,
+            native_virtual_key_code: vk,
+            auto_repeat: None,
+            is_keypad: None,
+            is_system_key: None,
+        };
+        input::dispatch_key_event(&self.client, &key_down, Some(&self.session_id)).await?;
+        input::dispatch_key_event(&self.client, &key_up, Some(&self.session_id)).await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(())
+    }
+
+    /// Navigates back in browser history and returns the resulting URL.
+    pub async fn go_back(&mut self) -> Result<String, RuntimeError> {
+        let _ = self.eval_string("window.history.back(); 'ok'").await?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        self.current_url().await
+    }
+
+    /// Returns the active viewport dimensions `(width, height)` in CSS pixels.
+    pub async fn viewport(&self) -> Result<(u32, u32), RuntimeError> {
+        let raw = self
+            .eval_string("`${window.innerWidth}x${window.innerHeight}`")
+            .await?;
+        let (w_str, h_str) = raw
+            .split_once('x')
+            .ok_or_else(|| RuntimeError::JavaScript(format!("unexpected viewport value: {raw}")))?;
+        let width = w_str
+            .parse::<u32>()
+            .map_err(|_| RuntimeError::JavaScript(format!("invalid viewport width: {w_str}")))?;
+        let height = h_str
+            .parse::<u32>()
+            .map_err(|_| RuntimeError::JavaScript(format!("invalid viewport height: {h_str}")))?;
+        Ok((width, height))
+    }
+
+    /// Overrides the viewport dimensions via `Emulation.setDeviceMetricsOverride`.
+    pub async fn set_viewport(
+        &mut self,
+        width: u32,
+        height: u32,
+        mobile: bool,
+    ) -> Result<(), RuntimeError> {
+        if width == 0 || height == 0 {
+            return Err(RuntimeError::JavaScript(
+                "viewport width and height must be positive".to_string(),
+            ));
+        }
+        let params = emulation::SetDeviceMetricsOverrideParams {
+            width: i64::from(width),
+            height: i64::from(height),
+            device_scale_factor: 1.0,
+            mobile,
+            screen_width: Some(i64::from(width)),
+            screen_height: Some(i64::from(height)),
+            position_x: None,
+            position_y: None,
+        };
+        emulation::set_device_metrics_override(&self.client, &params, Some(&self.session_id))
+            .await?;
         Ok(())
     }
 
@@ -919,5 +1299,89 @@ impl ActionBackend for CdpActionBackend {
                     .unwrap_or_else(|| "http error or failed request".to_string()),
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_ax_node(
+        node_id: &str,
+        parent_id: Option<&str>,
+        role: &str,
+        ignored: bool,
+    ) -> accessibility::AxNode {
+        accessibility::AxNode {
+            node_id: node_id.to_string(),
+            ignored,
+            role: Some(accessibility::AxValue {
+                value_type: "role".to_string(),
+                value: Some(serde_json::Value::String(role.to_string())),
+            }),
+            chrome_role: None,
+            name: None,
+            description: None,
+            value: None,
+            properties: None,
+            parent_id: parent_id.map(str::to_string),
+            child_ids: None,
+            backend_dom_node_id: None,
+            frame_id: None,
+        }
+    }
+
+    #[test]
+    fn compute_ax_depths_skips_document_generic_and_ignored_ancestors() {
+        let nodes = vec![
+            make_ax_node("root", None, "RootWebArea", false),
+            make_ax_node("main", Some("root"), "main", false),
+            make_ax_node("wrap", Some("main"), "generic", false),
+            make_ax_node("ign", Some("wrap"), "region", true),
+            make_ax_node("card", Some("ign"), "region", false),
+            make_ax_node("link", Some("card"), "link", false),
+        ];
+
+        let depths = compute_ax_depths(&nodes);
+        assert_eq!(depths.get("root"), Some(&0));
+        assert_eq!(depths.get("main"), Some(&0));
+        assert_eq!(depths.get("card"), Some(&1));
+        assert_eq!(depths.get("link"), Some(&2));
+    }
+
+    #[test]
+    fn nav_tracker_records_document_redirects_and_final_status() {
+        let mut tracker = NavTracker::default();
+        tracker.record_event(
+            "Network.requestWillBeSent",
+            &serde_json::json!({
+                "type": "Document",
+                "redirectResponse": { "status": 302, "url": "http://localhost/old" }
+            }),
+        );
+        // Non-document subresource should be ignored.
+        tracker.record_event(
+            "Network.responseReceived",
+            &serde_json::json!({
+                "type": "XHR",
+                "response": { "status": 404 }
+            }),
+        );
+        tracker.record_event(
+            "Network.responseReceived",
+            &serde_json::json!({
+                "type": "Document",
+                "response": { "status": 200 }
+            }),
+        );
+
+        assert_eq!(tracker.http_status, Some(200));
+        assert_eq!(
+            tracker.redirects,
+            vec![RedirectHop {
+                status: Some(302),
+                url: "http://localhost/old".to_string(),
+            }]
+        );
     }
 }

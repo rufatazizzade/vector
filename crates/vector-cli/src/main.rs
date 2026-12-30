@@ -73,6 +73,14 @@ enum Commands {
         /// Input trace file path.
         trace: String,
     },
+    /// Diagnose likely flake root cause from a recorded JSONL trace.
+    Diagnose {
+        /// Input JSONL trace file path.
+        trace: String,
+        /// Output format: `markdown` or `json`.
+        #[arg(long, default_value = "markdown")]
+        format: String,
+    },
     /// Run the MCP JSON-RPC 2.0 server over stdio.
     Mcp,
     /// Run an autonomous LLM agent toward a goal and optionally emit a Playwright `.spec.ts`.
@@ -269,6 +277,39 @@ async fn main() -> Result<()> {
         Commands::Replay { trace } => {
             let resp = client.send(DaemonCommand::Replay { trace }).await?;
             print_response(&resp)?;
+        }
+        Commands::Diagnose { trace, format } => {
+            let doc = vector_trace::read_trace_jsonl(&trace)?;
+            let mut signals = vector_agent::FlakeSignals::default();
+            for step in &doc.steps {
+                if let vector_trace::StepOutcome::Failed { reason } = &step.outcome {
+                    if signals.failure_message.is_empty() {
+                        signals.failure_message.clone_from(reason);
+                    }
+                }
+                if step.console_errors > 0 {
+                    signals.console_errors.push(format!(
+                        "step {}: {} console error(s)",
+                        step.seq, step.console_errors
+                    ));
+                }
+                if step.failed_requests > 0 {
+                    signals.failed_http_statuses.push(500);
+                }
+                if step.duration_ms >= 5_000 {
+                    signals.max_request_ms = Some(
+                        signals
+                            .max_request_ms
+                            .map_or(step.duration_ms, |m| m.max(step.duration_ms)),
+                    );
+                }
+            }
+            let diagnosis = vector_agent::diagnose_flake(&signals);
+            if format.eq_ignore_ascii_case("json") {
+                println!("{}", serde_json::to_string_pretty(&diagnosis)?);
+            } else {
+                println!("{}", diagnosis.to_markdown());
+            }
         }
         Commands::Mcp => {
             mcp::run_mcp_stdio(&cli.socket).await?;
