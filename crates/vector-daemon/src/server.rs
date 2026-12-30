@@ -1,4 +1,4 @@
-//! Unix-socket server loop and request dispatch for the Vector daemon.
+//! Daemon server loop and request dispatch for the Vector daemon.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -6,6 +6,9 @@ use std::sync::Arc;
 use serde_json::json;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(not(unix))]
+use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify};
 use tracing::{debug, info, warn};
@@ -16,8 +19,15 @@ use vector_trace::{
     read_trace_jsonl, StepOutcome, TraceHeader, TraceOperation, TraceStep, TraceWriter,
 };
 
+#[cfg(not(unix))]
+use crate::protocol::resolve_tcp_addr;
 use crate::protocol::{DaemonCommand, DaemonRequest, DaemonResponse};
 use crate::runtime::LiveBrowser;
+
+#[cfg(unix)]
+type IpcStream = UnixStream;
+#[cfg(not(unix))]
+type IpcStream = TcpStream;
 
 /// Errors produced by the daemon server or client.
 #[derive(Debug, Error)]
@@ -797,65 +807,108 @@ pub async fn run_server_with_default_state(
     run_server(socket_path, state).await
 }
 
-/// Run the Unix-socket listener server loop until a `Shutdown` command is received.
+/// Run the daemon listener server loop until a `Shutdown` command is received.
+///
+/// Uses a Unix domain socket on Unix platforms and falls back to loopback TCP on non-Unix
+/// platforms (e.g. Windows).
 pub async fn run_server(
     socket_path: impl AsRef<Path>,
     state: Arc<Mutex<DaemonState>>,
 ) -> Result<(), DaemonError> {
-    let path = socket_path.as_ref();
+    #[cfg(unix)]
+    {
+        let path = socket_path.as_ref();
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            tokio::fs::create_dir_all(parent).await?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
         }
-    }
 
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(DaemonError::Io(err)),
-    }
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(DaemonError::Io(err)),
+        }
 
-    let listener = UnixListener::bind(path)?;
-    let shutdown = Arc::new(Notify::new());
-    info!(socket = %path.display(), "vector daemon listening");
+        let listener = UnixListener::bind(path)?;
+        let shutdown = Arc::new(Notify::new());
+        info!(socket = %path.display(), "vector daemon listening");
 
-    loop {
-        tokio::select! {
-            accept_result = listener.accept() => {
-                match accept_result {
-                    Ok((stream, _addr)) => {
-                        let conn_state = Arc::clone(&state);
-                        let conn_shutdown = Arc::clone(&shutdown);
-                        tokio::spawn(async move {
-                            if let Err(err) = handle_connection(stream, conn_state, conn_shutdown).await {
-                                debug!(error = %err, "daemon client connection ended with error");
-                            }
-                        });
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "failed to accept daemon socket connection");
+        loop {
+            tokio::select! {
+                accept_result = listener.accept() => {
+                    match accept_result {
+                        Ok((stream, _addr)) => {
+                            let conn_state = Arc::clone(&state);
+                            let conn_shutdown = Arc::clone(&shutdown);
+                            tokio::spawn(async move {
+                                if let Err(err) = handle_connection(stream, conn_state, conn_shutdown).await {
+                                    debug!(error = %err, "daemon client connection ended with error");
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "failed to accept daemon socket connection");
+                        }
                     }
                 }
-            }
-            () = shutdown.notified() => {
-                info!(socket = %path.display(), "vector daemon shutting down");
-                break;
+                () = shutdown.notified() => {
+                    info!(socket = %path.display(), "vector daemon shutting down");
+                    break;
+                }
             }
         }
+
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                warn!(error = %err, socket = %path.display(), "failed to remove daemon socket");
+            }
+        }
+
+        Ok(())
     }
 
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => warn!(error = %err, socket = %path.display(), "failed to remove daemon socket"),
-    }
+    #[cfg(not(unix))]
+    {
+        let addr = resolve_tcp_addr(&socket_path.as_ref().to_string_lossy());
+        let listener = TcpListener::bind(addr).await?;
+        let shutdown = Arc::new(Notify::new());
+        info!(addr = %addr, "vector daemon listening on TCP loopback");
 
-    Ok(())
+        loop {
+            tokio::select! {
+                accept_result = listener.accept() => {
+                    match accept_result {
+                        Ok((stream, _peer)) => {
+                            let conn_state = Arc::clone(&state);
+                            let conn_shutdown = Arc::clone(&shutdown);
+                            tokio::spawn(async move {
+                                if let Err(err) = handle_connection(stream, conn_state, conn_shutdown).await {
+                                    debug!(error = %err, "daemon client connection ended with error");
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "failed to accept daemon TCP connection");
+                        }
+                    }
+                }
+                () = shutdown.notified() => {
+                    info!(addr = %addr, "vector daemon shutting down");
+                    break;
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 async fn handle_connection(
-    stream: UnixStream,
+    stream: IpcStream,
     state: Arc<Mutex<DaemonState>>,
     shutdown: Arc<Notify>,
 ) -> Result<(), DaemonError> {

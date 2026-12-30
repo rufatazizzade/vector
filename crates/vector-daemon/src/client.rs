@@ -1,14 +1,20 @@
-//! Async Unix-socket client for communicating with the Vector daemon.
+//! Async IPC client for communicating with the Vector daemon.
 
 use std::path::{Path, PathBuf};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(not(unix))]
+use tokio::net::TcpStream;
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
+#[cfg(not(unix))]
+use crate::protocol::resolve_tcp_addr;
 use crate::protocol::{DaemonCommand, DaemonRequest, DaemonResponse, DEFAULT_SOCKET_PATH};
 use crate::server::DaemonError;
 
-/// Client that sends requests to the Vector daemon over a Unix domain socket.
+/// Client that sends requests to the Vector daemon over a Unix domain socket
+/// (or loopback TCP on non-Unix platforms).
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
     socket_path: PathBuf,
@@ -33,12 +39,18 @@ impl DaemonClient {
         &self.socket_path
     }
 
-    /// Send a single [`DaemonRequest`] over the Unix socket and read its [`DaemonResponse`].
+    /// Send a single [`DaemonRequest`] over the daemon IPC transport and read its [`DaemonResponse`].
     pub async fn send_request(
         &self,
         request: &DaemonRequest,
     ) -> Result<DaemonResponse, DaemonError> {
+        #[cfg(unix)]
         let stream = UnixStream::connect(&self.socket_path).await?;
+        #[cfg(not(unix))]
+        let stream = {
+            let addr = resolve_tcp_addr(&self.socket_path.to_string_lossy());
+            TcpStream::connect(addr).await?
+        };
         let (reader, mut writer) = stream.into_split();
 
         let encoded = request.to_json_line()?;
@@ -67,8 +79,11 @@ impl DaemonClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::server::run_server_with_default_state;
+    #[cfg(unix)]
     use std::time::Duration;
+    #[cfg(unix)]
     use uuid::Uuid;
 
     #[test]
@@ -77,6 +92,7 @@ mod tests {
         assert_eq!(client.socket_path(), Path::new(DEFAULT_SOCKET_PATH));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn client_server_round_trip_and_shutdown() -> Result<(), Box<dyn std::error::Error>> {
         let id = Uuid::new_v4().simple().to_string();

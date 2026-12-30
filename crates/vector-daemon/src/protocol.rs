@@ -10,6 +10,22 @@ fn default_wait_timeout_ms() -> u64 {
 /// Default Unix domain socket path for the Vector daemon.
 pub const DEFAULT_SOCKET_PATH: &str = "/tmp/vector-daemon.sock";
 
+/// Default loopback TCP address used by the Vector daemon on non-Unix platforms (e.g. Windows).
+pub const DEFAULT_TCP_ADDR: &str = "127.0.0.1:4174";
+
+/// Resolve a socket path or `host:port` endpoint string to a TCP [`std::net::SocketAddr`]
+/// for the non-Unix loopback fallback transport.
+///
+/// If `endpoint` parses as a valid `SocketAddr`, that address is returned.
+/// Otherwise (for example, when passed a path-like string such as `/tmp/vector-daemon.sock`),
+/// [`DEFAULT_TCP_ADDR`] (`127.0.0.1:4174`) is returned.
+pub fn resolve_tcp_addr(endpoint: &str) -> std::net::SocketAddr {
+    endpoint
+        .trim()
+        .parse::<std::net::SocketAddr>()
+        .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], 4174)))
+}
+
 /// A line-delimited JSON request sent to the Vector daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonRequest {
@@ -296,6 +312,24 @@ mod tests {
     fn default_socket_path_is_non_empty() {
         assert!(!DEFAULT_SOCKET_PATH.is_empty());
         assert!(DEFAULT_SOCKET_PATH.ends_with(".sock"));
+    }
+
+    #[test]
+    fn resolve_tcp_addr_parses_endpoints_and_falls_back_for_paths() {
+        assert_eq!(
+            resolve_tcp_addr(DEFAULT_SOCKET_PATH).to_string(),
+            DEFAULT_TCP_ADDR
+        );
+        assert_eq!(
+            resolve_tcp_addr(r"C:\Users\dev\vector.sock").to_string(),
+            DEFAULT_TCP_ADDR
+        );
+        assert_eq!(resolve_tcp_addr("").to_string(), DEFAULT_TCP_ADDR);
+        assert_eq!(
+            resolve_tcp_addr("127.0.0.1:9999").to_string(),
+            "127.0.0.1:9999"
+        );
+        assert_eq!(resolve_tcp_addr("  [::1]:5555  ").to_string(), "[::1]:5555");
     }
 
     #[test]
