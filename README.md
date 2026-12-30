@@ -97,6 +97,13 @@ vector mcp
 }
 ```
 
+Or install as a **Claude Code plugin**:
+
+```bash
+claude plugin marketplace add rufatazizzade/vector
+claude plugin install vector@vector-marketplace
+```
+
 ## Verification
 
 ```bash

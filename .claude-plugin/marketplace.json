@@ -1,0 +1,14 @@
+{
+  "name": "vector-marketplace",
+  "owner": {
+    "name": "Rufat Azizzade",
+    "url": "https://github.com/rufatazizzade"
+  },
+  "plugins": [
+    {
+      "name": "vector",
+      "source": "./plugins/vector",
+      "description": "AI-native Rust CDP browser runtime for agentic browsing, zero-LLM Playwright compilation, self-healing locators, and autonomous QA audits."
+    }
+  ]
+}
