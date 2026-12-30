@@ -387,6 +387,8 @@ pub struct LiveBrowser {
     telemetry_cursor: u64,
     nav_tracker: Arc<Mutex<NavTracker>>,
     telemetry_task: Option<JoinHandle<()>>,
+    screencast_buffer: Option<Arc<Mutex<crate::screencast::ScreencastBuffer>>>,
+    screencast_task: Option<JoinHandle<()>>,
 }
 
 impl LiveBrowser {
@@ -561,6 +563,8 @@ impl LiveBrowser {
             telemetry_cursor: 0,
             nav_tracker,
             telemetry_task: Some(telemetry_task),
+            screencast_buffer: None,
+            screencast_task: None,
         })
     }
 
@@ -1144,6 +1148,74 @@ impl LiveBrowser {
         Ok(res.data)
     }
 
+    /// Starts an opt-in CDP screencast buffered in memory (up to `max_frames`).
+    pub async fn start_screencast(
+        &mut self,
+        params: page::StartScreencastParams,
+        max_frames: usize,
+    ) -> Result<(), RuntimeError> {
+        if let Some(handle) = self.screencast_task.take() {
+            handle.abort();
+        }
+        let buffer = Arc::new(Mutex::new(crate::screencast::ScreencastBuffer::new(
+            max_frames,
+        )));
+        let buffer_bg = Arc::clone(&buffer);
+        let client_bg = self.client.clone();
+        let watched_session = self.session_id.clone();
+        let mut events = self.client.subscribe_events();
+        let task = tokio::spawn(async move {
+            while let Ok(evt) = events.recv().await {
+                if evt.session_id.as_ref() != Some(&watched_session) {
+                    continue;
+                }
+                if evt.method != "Page.screencastFrame" {
+                    continue;
+                }
+                if let Ok(frame) = serde_json::from_value::<page::ScreencastFrameEvent>(evt.params)
+                {
+                    let now_ms = u64::try_from(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis()),
+                    )
+                    .unwrap_or(u64::MAX);
+                    buffer_bg
+                        .lock()
+                        .await
+                        .push(now_ms, frame.data, frame.metadata);
+                    let _ = page::screencast_frame_ack(
+                        &client_bg,
+                        &page::ScreencastFrameAckParams {
+                            session_id: frame.session_id,
+                        },
+                        Some(&watched_session),
+                    )
+                    .await;
+                }
+            }
+        });
+        page::start_screencast(&self.client, &params, Some(&self.session_id)).await?;
+        self.screencast_buffer = Some(buffer);
+        self.screencast_task = Some(task);
+        Ok(())
+    }
+
+    /// Stops an active CDP screencast and drains all buffered frames.
+    pub async fn stop_screencast(
+        &mut self,
+    ) -> Result<Vec<crate::screencast::ScreencastFrame>, RuntimeError> {
+        let _ = page::stop_screencast(&self.client, Some(&self.session_id)).await;
+        if let Some(handle) = self.screencast_task.take() {
+            handle.abort();
+        }
+        if let Some(buffer) = self.screencast_buffer.take() {
+            Ok(buffer.lock().await.drain_all())
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
     /// Evaluates a JS expression and returns its string value.
     pub async fn eval_string(&self, expression: &str) -> Result<String, RuntimeError> {
         let mut params = runtime::EvaluateParams::new(expression);
@@ -1217,6 +1289,9 @@ impl LiveBrowser {
 
     /// Gracefully closes the target, CDP connection, and Chromium process.
     pub async fn close(mut self) -> Result<(), RuntimeError> {
+        if let Some(handle) = self.screencast_task.take() {
+            handle.abort();
+        }
         if let Some(handle) = self.telemetry_task.take() {
             handle.abort();
         }
