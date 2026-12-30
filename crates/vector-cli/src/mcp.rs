@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use vector_daemon::{DaemonClient, DaemonCommand, DaemonResponse};
-
 /// Poll interval while waiting for an auto-started daemon socket to become ready.
 const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
@@ -165,6 +164,15 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "vector_screenshot",
+            "description": "Capture a PNG screenshot of the current page for visual inspection.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        },
+        {
             "name": "vector_telemetry",
             "description": "Drain captured network HTTP status codes, failed requests, console logs, and uncaught page exceptions since the last call.",
             "inputSchema": {
@@ -254,6 +262,7 @@ pub fn tool_call_to_command(params: &Value) -> Result<DaemonCommand, JsonRpcErro
             let out = require_string(args, "out")?;
             Ok(DaemonCommand::Compile { trace, out })
         }
+        "vector_screenshot" => Ok(DaemonCommand::Screenshot),
         "vector_telemetry" => Ok(DaemonCommand::Telemetry),
         "vector_reload" => Ok(DaemonCommand::Reload),
         "vector_wait" => {
@@ -310,6 +319,38 @@ pub fn handle_static_request(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
     };
 
     Some(response)
+}
+
+/// Format a [`DaemonResponse`] as an MCP `tools/call` result payload.
+///
+/// Image payloads (e.g. from `vector_screenshot`) are returned using MCP's
+/// native `{ "type": "image", "data": "...", "mimeType": "..." }` content block.
+fn format_tool_result(daemon_resp: &DaemonResponse) -> Value {
+    if daemon_resp.ok {
+        if let Some(result) = &daemon_resp.result {
+            if let (Some(data), Some(mime_type)) = (
+                result.get("data").and_then(Value::as_str),
+                result.get("mime_type").and_then(Value::as_str),
+            ) {
+                if mime_type.starts_with("image/") {
+                    return json!({
+                        "content": [{
+                            "type": "image",
+                            "data": data,
+                            "mimeType": mime_type
+                        }],
+                        "isError": false
+                    });
+                }
+            }
+        }
+    }
+    let text = serde_json::to_string(daemon_resp)
+        .unwrap_or_else(|err| format!("{{\"ok\":false,\"error\":\"{err}\"}}"));
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": !daemon_resp.ok
+    })
 }
 
 /// Return `true` when a daemon client error indicates the daemon socket is not running.
@@ -429,17 +470,7 @@ pub async fn handle_mcp_request_with_socket(
     };
 
     let response = match send_with_autostart(client, socket_path, command).await {
-        Ok(daemon_resp) => {
-            let text = serde_json::to_string(&daemon_resp)
-                .unwrap_or_else(|err| format!("{{\"ok\":false,\"error\":\"{err}\"}}"));
-            JsonRpcResponse::ok(
-                req.id.clone(),
-                json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "isError": !daemon_resp.ok
-                }),
-            )
-        }
+        Ok(daemon_resp) => JsonRpcResponse::ok(req.id.clone(), format_tool_result(&daemon_resp)),
         Err(err_msg) => JsonRpcResponse::ok(
             req.id.clone(),
             json!({
@@ -546,6 +577,7 @@ mod tests {
                 "vector_click",
                 "vector_fill",
                 "vector_compile",
+                "vector_screenshot",
                 "vector_telemetry",
                 "vector_reload",
                 "vector_wait",
@@ -638,6 +670,9 @@ mod tests {
             }
         );
 
+        let screenshot = tool_call_to_command(&json!({ "name": "vector_screenshot" }))?;
+        assert_eq!(screenshot, DaemonCommand::Screenshot);
+
         let telemetry = tool_call_to_command(&json!({ "name": "vector_telemetry" }))?;
         assert_eq!(telemetry, DaemonCommand::Telemetry);
 
@@ -673,6 +708,22 @@ mod tests {
             "arguments": {}
         }));
         assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn formats_image_payload_as_mcp_image_content() {
+        let daemon_resp = DaemonResponse::ok(
+            "req-1",
+            json!({
+                "mime_type": "image/png",
+                "data": "iVBORw0KGgo="
+            }),
+        );
+        let formatted = format_tool_result(&daemon_resp);
+        assert_eq!(formatted["isError"], json!(false));
+        assert_eq!(formatted["content"][0]["type"], json!("image"));
+        assert_eq!(formatted["content"][0]["mimeType"], json!("image/png"));
+        assert_eq!(formatted["content"][0]["data"], json!("iVBORw0KGgo="));
     }
 
     #[test]

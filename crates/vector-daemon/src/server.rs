@@ -182,6 +182,9 @@ pub fn handle_request(state: &mut DaemonState, request: DaemonRequest) -> Daemon
                 }),
             )
         }
+        DaemonCommand::Screenshot => {
+            DaemonResponse::err(id, "live browser unavailable for screenshot")
+        }
         DaemonCommand::Telemetry => DaemonResponse::ok(
             id,
             json!({
@@ -429,6 +432,19 @@ pub async fn handle_request_async(
                     id,
                     json!({ "trace": trace, "steps": doc.steps.len(), "status": "validated" }),
                 ),
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::Screenshot if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let Some(browser) = state.browser.as_ref() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser.capture_screenshot_base64().await {
+                Ok(data) => {
+                    DaemonResponse::ok(id, json!({ "mime_type": "image/png", "data": data }))
+                }
                 Err(err) => DaemonResponse::err(id, err.to_string()),
             }
         }

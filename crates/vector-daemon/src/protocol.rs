@@ -91,6 +91,8 @@ pub enum DaemonCommand {
         /// Input trace file path to replay.
         trace: String,
     },
+    /// Capture a PNG screenshot of the current page as base64.
+    Screenshot,
     /// Drain captured network HTTP statuses, failed requests, console messages, and exceptions.
     Telemetry,
     /// Reload the active page.
@@ -190,6 +192,7 @@ mod tests {
             DaemonCommand::Replay {
                 trace: "/tmp/trace.json".to_string(),
             },
+            DaemonCommand::Screenshot,
             DaemonCommand::Telemetry,
             DaemonCommand::Reload,
             DaemonCommand::Wait {
