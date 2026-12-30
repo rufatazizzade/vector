@@ -1,11 +1,41 @@
-//! Chrome/Chromium binary discovery across macOS, Linux, `PATH`, and env override.
+//! Cross-browser binary discovery (Chromium, Firefox, WebKit) across macOS,
+//! Linux, Windows, `PATH`, and env overrides.
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::BrowserError;
+
+/// Supported browser engine families for binary discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserKind {
+    /// Chromium-based browsers (Chrome, Chromium, Brave, Edge, Canary).
+    Chromium,
+    /// Mozilla Firefox (Gecko).
+    Firefox,
+    /// WebKit-based browsers (Safari, MiniBrowser, WebKit).
+    WebKit,
+}
+
+/// A discovered browser binary paired with its engine family.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredBrowser {
+    /// Browser engine family.
+    pub kind: BrowserKind,
+    /// Filesystem path to the discovered browser executable.
+    pub path: PathBuf,
+}
 
 /// Environment variable that overrides automatic Chrome/Chromium discovery.
 pub const CHROME_PATH_ENV: &str = "VECTOR_CHROME_PATH";
+
+/// Environment variable that overrides automatic Firefox discovery.
+pub const FIREFOX_PATH_ENV: &str = "VECTOR_FIREFOX_PATH";
+
+/// Environment variable that overrides automatic WebKit discovery.
+pub const WEBKIT_PATH_ENV: &str = "VECTOR_WEBKIT_PATH";
 
 /// Well-known Chrome/Chromium executable paths on macOS.
 pub const MACOS_CANDIDATES: &[&str] = &[
@@ -35,6 +65,48 @@ pub const PATH_CANDIDATES: &[&str] = &[
     "chromium-browser",
 ];
 
+/// Well-known Firefox executable paths on macOS.
+pub const FIREFOX_MACOS_CANDIDATES: &[&str] = &[
+    "/Applications/Firefox.app/Contents/MacOS/firefox",
+    "/Applications/Firefox Developer Edition.app/Contents/MacOS/firefox",
+    "/Applications/Firefox Nightly.app/Contents/MacOS/firefox",
+];
+
+/// Well-known Firefox executable paths on Linux.
+pub const FIREFOX_LINUX_CANDIDATES: &[&str] = &[
+    "/usr/bin/firefox",
+    "/usr/bin/firefox-esr",
+    "/snap/bin/firefox",
+    "/usr/local/bin/firefox",
+];
+
+/// Well-known Firefox executable paths on Windows.
+pub const FIREFOX_WINDOWS_CANDIDATES: &[&str] = &[
+    r"C:\Program Files\Mozilla Firefox\firefox.exe",
+    r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe",
+];
+
+/// Firefox executable names searched on `PATH` via `which`.
+pub const FIREFOX_PATH_CANDIDATES: &[&str] = &["firefox", "firefox-esr"];
+
+/// Well-known WebKit executable paths on macOS.
+pub const WEBKIT_MACOS_CANDIDATES: &[&str] = &[
+    "/Applications/Safari.app/Contents/MacOS/Safari",
+    "/Applications/Safari Technology Preview.app/Contents/MacOS/Safari Technology Preview",
+];
+
+/// Well-known WebKit executable paths on Linux.
+pub const WEBKIT_LINUX_CANDIDATES: &[&str] = &[
+    "/usr/bin/MiniBrowser",
+    "/usr/lib/webkit2gtk-4.1/MiniBrowser",
+    "/usr/lib/webkit2gtk-4.0/MiniBrowser",
+    "/usr/local/bin/MiniBrowser",
+    "/usr/bin/webkit",
+];
+
+/// WebKit executable names searched on `PATH` via `which`.
+pub const WEBKIT_PATH_CANDIDATES: &[&str] = &["MiniBrowser", "webkit"];
+
 /// Locate a Chrome/Chromium binary using:
 /// 1. `VECTOR_CHROME_PATH` environment variable (fails immediately if set to a missing path)
 /// 2. Platform-specific standard installation paths (macOS / Linux)
@@ -49,7 +121,59 @@ pub fn find_chrome() -> Result<PathBuf, BrowserError> {
     )
 }
 
-/// Returns the default candidate paths for the current platform.
+/// Locate a Firefox binary using:
+/// 1. `VECTOR_FIREFOX_PATH` environment variable (fails immediately if set to a missing path)
+/// 2. Platform-specific standard installation paths (macOS / Linux / Windows)
+/// 3. `PATH` lookup via [`which::which`]
+pub fn discover_firefox() -> Result<PathBuf, BrowserError> {
+    let env_override = std::env::var_os(FIREFOX_PATH_ENV).map(PathBuf::from);
+    find_binary_with(
+        FIREFOX_PATH_ENV,
+        env_override.as_deref(),
+        firefox_platform_candidates(),
+        FIREFOX_PATH_CANDIDATES,
+    )
+}
+
+/// Locate a WebKit binary using:
+/// 1. `VECTOR_WEBKIT_PATH` environment variable (fails immediately if set to a missing path)
+/// 2. Platform-specific standard installation paths (macOS / Linux)
+/// 3. `PATH` lookup via [`which::which`]
+pub fn discover_webkit() -> Result<PathBuf, BrowserError> {
+    let env_override = std::env::var_os(WEBKIT_PATH_ENV).map(PathBuf::from);
+    find_binary_with(
+        WEBKIT_PATH_ENV,
+        env_override.as_deref(),
+        webkit_platform_candidates(),
+        WEBKIT_PATH_CANDIDATES,
+    )
+}
+
+/// Collect all available browsers across Chromium, Firefox, and WebKit.
+pub fn discover_all_browsers() -> Vec<DiscoveredBrowser> {
+    let mut discovered = Vec::new();
+    if let Ok(path) = find_chrome() {
+        discovered.push(DiscoveredBrowser {
+            kind: BrowserKind::Chromium,
+            path,
+        });
+    }
+    if let Ok(path) = discover_firefox() {
+        discovered.push(DiscoveredBrowser {
+            kind: BrowserKind::Firefox,
+            path,
+        });
+    }
+    if let Ok(path) = discover_webkit() {
+        discovered.push(DiscoveredBrowser {
+            kind: BrowserKind::WebKit,
+            path,
+        });
+    }
+    discovered
+}
+
+/// Returns the default Chrome/Chromium candidate paths for the current platform.
 pub fn platform_candidates() -> &'static [&'static str] {
     if cfg!(target_os = "macos") {
         MACOS_CANDIDATES
@@ -60,8 +184,41 @@ pub fn platform_candidates() -> &'static [&'static str] {
     }
 }
 
-/// Core discovery logic parameterized for testability.
+/// Returns the default Firefox candidate paths for the current platform.
+pub fn firefox_platform_candidates() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        FIREFOX_MACOS_CANDIDATES
+    } else if cfg!(target_os = "linux") {
+        FIREFOX_LINUX_CANDIDATES
+    } else if cfg!(target_os = "windows") {
+        FIREFOX_WINDOWS_CANDIDATES
+    } else {
+        &[]
+    }
+}
+
+/// Returns the default WebKit candidate paths for the current platform.
+pub fn webkit_platform_candidates() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        WEBKIT_MACOS_CANDIDATES
+    } else if cfg!(target_os = "linux") {
+        WEBKIT_LINUX_CANDIDATES
+    } else {
+        &[]
+    }
+}
+
+/// Core Chrome/Chromium discovery logic parameterized for testability.
 pub fn find_chrome_with(
+    env_override: Option<&Path>,
+    known_paths: &[&str],
+    path_names: &[&str],
+) -> Result<PathBuf, BrowserError> {
+    find_binary_with(CHROME_PATH_ENV, env_override, known_paths, path_names)
+}
+
+fn find_binary_with(
+    env_var: &'static str,
     env_override: Option<&Path>,
     known_paths: &[&str],
     path_names: &[&str],
@@ -93,9 +250,7 @@ pub fn find_chrome_with(
         }
     }
 
-    Err(BrowserError::BinaryNotFound {
-        env_var: CHROME_PATH_ENV,
-    })
+    Err(BrowserError::BinaryNotFound { env_var })
 }
 
 #[cfg(test)]
@@ -144,6 +299,75 @@ mod tests {
                 let found = find_chrome_with(None, &candidates, &[]).ok();
                 assert_eq!(found, Some(exe));
             }
+        }
+    }
+
+    #[test]
+    fn browser_kind_serde_round_trip() {
+        for (kind, expected_json) in [
+            (BrowserKind::Chromium, "\"chromium\""),
+            (BrowserKind::Firefox, "\"firefox\""),
+            (BrowserKind::WebKit, "\"webkit\""),
+        ] {
+            let json = serde_json::to_string(&kind).ok();
+            assert_eq!(json.as_deref(), Some(expected_json));
+            let decoded: Option<BrowserKind> = serde_json::from_str(expected_json).ok();
+            assert_eq!(decoded, Some(kind));
+        }
+    }
+
+    #[test]
+    fn discovered_browser_serde_round_trip() {
+        let browser = DiscoveredBrowser {
+            kind: BrowserKind::Firefox,
+            path: PathBuf::from("/usr/bin/firefox"),
+        };
+        let json = serde_json::to_string(&browser).ok();
+        assert!(json.is_some());
+        let decoded: Option<DiscoveredBrowser> = json.and_then(|s| serde_json::from_str(&s).ok());
+        assert_eq!(decoded, Some(browser));
+    }
+
+    #[test]
+    fn firefox_candidates_include_expected_paths() {
+        assert!(
+            FIREFOX_MACOS_CANDIDATES.contains(&"/Applications/Firefox.app/Contents/MacOS/firefox")
+        );
+        assert!(FIREFOX_LINUX_CANDIDATES.contains(&"/usr/bin/firefox"));
+        assert!(
+            FIREFOX_WINDOWS_CANDIDATES.contains(&r"C:\Program Files\Mozilla Firefox\firefox.exe")
+        );
+        assert!(FIREFOX_PATH_CANDIDATES.contains(&"firefox"));
+    }
+
+    #[test]
+    fn webkit_candidates_include_expected_paths() {
+        assert!(WEBKIT_MACOS_CANDIDATES.contains(&"/Applications/Safari.app/Contents/MacOS/Safari"));
+        assert!(WEBKIT_PATH_CANDIDATES.contains(&"MiniBrowser"));
+        assert!(WEBKIT_PATH_CANDIDATES.contains(&"webkit"));
+    }
+
+    #[test]
+    fn find_binary_with_uses_supplied_env_var_on_not_found() {
+        let err = find_binary_with(FIREFOX_PATH_ENV, None, &["/definitely/not/firefox"], &[]);
+        assert!(matches!(
+            err,
+            Err(BrowserError::BinaryNotFound {
+                env_var: FIREFOX_PATH_ENV
+            })
+        ));
+    }
+
+    #[test]
+    fn discover_all_browsers_returns_only_existing_files() {
+        let browsers = discover_all_browsers();
+        for browser in browsers {
+            assert!(
+                browser.path.is_file(),
+                "discovered {:?} path does not exist: {}",
+                browser.kind,
+                browser.path.display()
+            );
         }
     }
 }
