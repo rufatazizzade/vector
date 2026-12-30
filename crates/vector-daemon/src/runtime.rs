@@ -55,44 +55,92 @@ fn is_structural_indent_role(role: &str) -> bool {
     )
 }
 
-/// Compute compact visual indentation depth for each AX node, skipping
-/// ignored nodes and empty `generic`/`none`/`document` wrapper ancestors.
-fn compute_ax_depths(nodes: &[accessibility::AxNode]) -> HashMap<String, usize> {
-    let meta: HashMap<&str, (Option<&str>, bool)> = nodes
-        .iter()
-        .map(|n| {
-            let role = n
-                .role
-                .as_ref()
-                .and_then(|v| v.value.as_ref())
-                .and_then(|v| v.as_str())
-                .unwrap_or("generic");
-            let counts = !n.ignored && is_structural_indent_role(role);
-            (n.node_id.as_str(), (n.parent_id.as_deref(), counts))
-        })
-        .collect();
-
-    let mut depths = HashMap::with_capacity(nodes.len());
-    for node in nodes {
-        let mut depth: usize = 0;
-        let mut cur = node.parent_id.as_deref();
-        let mut hops = 0usize;
-        while let Some(parent_id) = cur {
-            if hops >= 128 || depth >= MAX_SNAPSHOT_DEPTH {
-                break;
-            }
-            hops += 1;
-            let Some(&(next_parent, counts)) = meta.get(parent_id) else {
-                break;
-            };
-            if counts {
-                depth += 1;
-            }
-            cur = next_parent;
-        }
-        depths.insert(node.node_id.clone(), depth);
+/// Order AX nodes into depth-first pre-order by `child_ids` (falling back to
+/// `parent_id` order) and compute compact visual indentation depth for each
+/// node in `O(N)` time without cloning `node_id` strings.
+///
+/// Returns `(original_node_index, depth)` pairs.
+fn order_ax_nodes_dfs(nodes: &[accessibility::AxNode]) -> Vec<(usize, usize)> {
+    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
+    let mut counts: Vec<bool> = Vec::with_capacity(nodes.len());
+    for (idx, n) in nodes.iter().enumerate() {
+        id_to_idx.insert(n.node_id.as_str(), idx);
+        let role = n
+            .role
+            .as_ref()
+            .and_then(|v| v.value.as_ref())
+            .and_then(|v| v.as_str())
+            .unwrap_or("generic");
+        counts.push(!n.ignored && is_structural_indent_role(role));
     }
-    depths
+
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut has_parent: Vec<bool> = vec![false; nodes.len()];
+
+    // First honor explicit `child_ids` ordering from CDP when present.
+    for (idx, n) in nodes.iter().enumerate() {
+        if let Some(cids) = &n.child_ids {
+            for cid in cids {
+                if let Some(&child_idx) = id_to_idx.get(cid.as_str()) {
+                    if child_idx != idx {
+                        children[idx].push(child_idx);
+                        has_parent[child_idx] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fall back to `parent_id` for any nodes not already attached via `child_ids`.
+    for (idx, n) in nodes.iter().enumerate() {
+        if has_parent[idx] {
+            continue;
+        }
+        if let Some(pid) = n.parent_id.as_deref() {
+            if let Some(&parent_idx) = id_to_idx.get(pid) {
+                if parent_idx != idx {
+                    children[parent_idx].push(idx);
+                    has_parent[idx] = true;
+                }
+            }
+        }
+    }
+
+    let mut visited: Vec<bool> = vec![false; nodes.len()];
+    let mut ordered: Vec<(usize, usize)> = Vec::with_capacity(nodes.len());
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(64);
+
+    // Seed with root nodes (reverse order so stack pops roots in original order).
+    for idx in (0..nodes.len()).rev() {
+        if !has_parent[idx] {
+            stack.push((idx, 0));
+        }
+    }
+
+    while let Some((idx, depth)) = stack.pop() {
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        ordered.push((idx, depth));
+        let next_depth = depth
+            .saturating_add(usize::from(counts[idx]))
+            .min(MAX_SNAPSHOT_DEPTH);
+        for &child_idx in children[idx].iter().rev() {
+            if !visited[child_idx] {
+                stack.push((child_idx, next_depth));
+            }
+        }
+    }
+
+    // Guard against disconnected cycles so no node is ever dropped.
+    for (idx, &seen) in visited.iter().enumerate() {
+        if !seen {
+            ordered.push((idx, 0));
+        }
+    }
+
+    ordered
 }
 
 /// Errors produced by [`LiveBrowser`].
@@ -105,7 +153,7 @@ pub enum RuntimeError {
     #[error("cdp error: {0}")]
     Cdp(#[from] CdpError),
     /// Target element reference does not exist in the current snapshot.
-    #[error("unknown element ref '{0}'; run snapshot first")]
+    #[error("unknown or stale element ref '{0}'; refs are invalidated after navigation or reload — call vector_snapshot first")]
     UnknownRef(String),
     /// Target element could not be resolved to a live DOM object.
     #[error("failed to resolve element ref '{0}': {1}")]
@@ -339,6 +387,8 @@ pub struct LiveBrowser {
     telemetry_cursor: u64,
     nav_tracker: Arc<Mutex<NavTracker>>,
     telemetry_task: Option<JoinHandle<()>>,
+    screencast_buffer: Option<Arc<Mutex<crate::screencast::ScreencastBuffer>>>,
+    screencast_task: Option<JoinHandle<()>>,
 }
 
 impl LiveBrowser {
@@ -365,6 +415,22 @@ impl LiveBrowser {
             Some(&session_id),
         )
         .await;
+
+        if let Some(ref vp) = config.context.viewport {
+            if vp.width > 0 && vp.height > 0 {
+                let params = emulation::SetDeviceMetricsOverrideParams {
+                    width: i64::from(vp.width),
+                    height: i64::from(vp.height),
+                    device_scale_factor: vp.device_scale_factor,
+                    mobile: false,
+                    screen_width: Some(i64::from(vp.width)),
+                    screen_height: Some(i64::from(vp.height)),
+                    position_x: None,
+                    position_y: None,
+                };
+                emulation::set_device_metrics_override(&client, &params, Some(&session_id)).await?;
+            }
+        }
 
         let telemetry = Arc::new(Mutex::new(TelemetryBuffer::default()));
         let telemetry_bg = Arc::clone(&telemetry);
@@ -513,6 +579,8 @@ impl LiveBrowser {
             telemetry_cursor: 0,
             nav_tracker,
             telemetry_task: Some(telemetry_task),
+            screencast_buffer: None,
+            screencast_task: None,
         })
     }
 
@@ -581,7 +649,12 @@ impl LiveBrowser {
     }
 
     /// Reloads the current page and waits for `readyState` to settle.
+    ///
+    /// Invalidates the cached snapshot and increments the snapshot generation so
+    /// stale element refs from before the reload cannot be reused.
     pub async fn reload(&mut self) -> Result<String, RuntimeError> {
+        self.last_snapshot = None;
+        self.generation = self.generation.saturating_add(1);
         let _ = self.eval_string("window.location.reload(); 'ok'").await?;
         tokio::time::sleep(Duration::from_millis(100)).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -638,9 +711,19 @@ impl LiveBrowser {
     /// Captures a semantic snapshot by running `Accessibility.getFullAXTree` and
     /// `DOMSnapshot.captureSnapshot` concurrently in a single batched CDP round-trip.
     pub async fn snapshot(&mut self) -> Result<SemanticSnapshot, RuntimeError> {
+        Ok(self.snapshot_into_state().await?.clone())
+    }
+
+    /// Captures and stores the latest [`SemanticSnapshot`] in place without cloning it.
+    async fn snapshot_into_state(&mut self) -> Result<&SemanticSnapshot, RuntimeError> {
+        // Release the previous snapshot's heap allocations before parsing the next one.
+        self.last_snapshot = None;
+
         let ds_params = dom_snapshot::CaptureSnapshotParams {
             computed_styles: Vec::new(),
-            include_dom_rects: Some(true),
+            // `layout.bounds` is still emitted when `include_dom_rects` is false; skipping
+            // the extra offset/scroll/client rects cuts payload size dramatically on huge pages.
+            include_dom_rects: Some(false),
             include_paint_order: Some(false),
             include_blended_background_colors: Some(false),
             include_text_color_opacities: Some(false),
@@ -655,17 +738,18 @@ impl LiveBrowser {
         let frame_id = self.target_id.as_str().to_string();
         let session_str = self.session_id.as_str().to_string();
 
-        let ax_depths = compute_ax_depths(&ax.nodes);
+        let ordered_ax = order_ax_nodes_dfs(&ax.nodes);
+        let mut ax_slots: Vec<Option<accessibility::AxNode>> =
+            ax.nodes.into_iter().map(Some).collect();
         let mut interactive_ids: HashSet<i64> = HashSet::new();
-        let mut raw_nodes: Vec<RawNodeInput> = ax
-            .nodes
+        let mut raw_nodes: Vec<RawNodeInput> = ordered_ax
             .into_iter()
-            .filter_map(|node| {
+            .filter_map(|(idx, depth)| {
+                let node = ax_slots.get_mut(idx)?.take()?;
                 // Skip ignored AX nodes before allocating any strings.
                 if node.ignored {
                     return None;
                 }
-                let depth = ax_depths.get(&node.node_id).copied().unwrap_or(0);
                 let backend_node_id = node.backend_dom_node_id?.as_i64();
                 let role_str = node
                     .role
@@ -772,40 +856,45 @@ impl LiveBrowser {
             })
             .collect();
 
-        let (url, title, meta_map) = build_dom_meta_map(&ds, &interactive_ids);
+        let (url, title, mut meta_map) = build_dom_meta_map(&ds, &interactive_ids);
+        // Drop the raw DOMSnapshot tree immediately before building the semantic snapshot.
+        drop(ds);
 
-        // Enrich interactive nodes from the filtered in-memory DOMSnapshot map.
+        // Enrich interactive nodes by moving strings out of the filtered DOMSnapshot map.
         for node in &mut raw_nodes {
             if !interactive_ids.contains(&node.backend_node_id) {
                 continue;
             }
-            if let Some(meta) = meta_map.get(&node.backend_node_id) {
-                node.tag_name.clone_from(&meta.tag);
-                node.placeholder.clone_from(&meta.placeholder);
-                node.label.clone_from(&meta.label);
-                node.test_id.clone_from(&meta.test_id);
-                node.href.clone_from(&meta.href);
-                node.input_type.clone_from(&meta.input_type);
+            if let Some(meta) = meta_map.remove(&node.backend_node_id) {
+                node.tag_name = meta.tag;
+                node.placeholder = meta.placeholder;
+                node.label = meta.label;
+                node.test_id = meta.test_id;
+                node.href = meta.href;
+                node.input_type = meta.input_type;
                 if let Some(bbox) = meta.bbox {
                     node.visible = !bbox.is_zero_size();
                     node.bbox = Some(bbox);
                 }
             }
         }
+        drop(meta_map);
 
         let mut builder = SnapshotBuilder::new(url, title, &frame_id)
             .with_generation(self.generation)
             .with_config(SnapshotBuilderConfig::default());
         builder.extend_nodes(raw_nodes);
         let snap = builder.build();
-        self.last_snapshot = Some(snap.clone());
-        Ok(snap)
+        self.last_snapshot = Some(snap);
+        self.last_snapshot
+            .as_ref()
+            .ok_or_else(|| RuntimeError::JavaScript("snapshot unexpectedly missing".to_string()))
     }
 
     /// Captures and formats a compact LLM-friendly semantic snapshot string.
     pub async fn snapshot_text(&mut self) -> Result<String, RuntimeError> {
-        let snap = self.snapshot().await?;
-        Ok(format_snapshot(&snap))
+        let snap = self.snapshot_into_state().await?;
+        Ok(format_snapshot(snap))
     }
 
     /// Probes the live DOM/layout actionability of `ref_id` including `elementFromPoint`.
@@ -1080,6 +1169,74 @@ impl LiveBrowser {
         Ok(res.data)
     }
 
+    /// Starts an opt-in CDP screencast buffered in memory (up to `max_frames`).
+    pub async fn start_screencast(
+        &mut self,
+        params: page::StartScreencastParams,
+        max_frames: usize,
+    ) -> Result<(), RuntimeError> {
+        if let Some(handle) = self.screencast_task.take() {
+            handle.abort();
+        }
+        let buffer = Arc::new(Mutex::new(crate::screencast::ScreencastBuffer::new(
+            max_frames,
+        )));
+        let buffer_bg = Arc::clone(&buffer);
+        let client_bg = self.client.clone();
+        let watched_session = self.session_id.clone();
+        let mut events = self.client.subscribe_events();
+        let task = tokio::spawn(async move {
+            while let Ok(evt) = events.recv().await {
+                if evt.session_id.as_ref() != Some(&watched_session) {
+                    continue;
+                }
+                if evt.method != "Page.screencastFrame" {
+                    continue;
+                }
+                if let Ok(frame) = serde_json::from_value::<page::ScreencastFrameEvent>(evt.params)
+                {
+                    let now_ms = u64::try_from(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis()),
+                    )
+                    .unwrap_or(u64::MAX);
+                    buffer_bg
+                        .lock()
+                        .await
+                        .push(now_ms, frame.data, frame.metadata);
+                    let _ = page::screencast_frame_ack(
+                        &client_bg,
+                        &page::ScreencastFrameAckParams {
+                            session_id: frame.session_id,
+                        },
+                        Some(&watched_session),
+                    )
+                    .await;
+                }
+            }
+        });
+        page::start_screencast(&self.client, &params, Some(&self.session_id)).await?;
+        self.screencast_buffer = Some(buffer);
+        self.screencast_task = Some(task);
+        Ok(())
+    }
+
+    /// Stops an active CDP screencast and drains all buffered frames.
+    pub async fn stop_screencast(
+        &mut self,
+    ) -> Result<Vec<crate::screencast::ScreencastFrame>, RuntimeError> {
+        let _ = page::stop_screencast(&self.client, Some(&self.session_id)).await;
+        if let Some(handle) = self.screencast_task.take() {
+            handle.abort();
+        }
+        if let Some(buffer) = self.screencast_buffer.take() {
+            Ok(buffer.lock().await.drain_all())
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
     /// Evaluates a JS expression and returns its string value.
     pub async fn eval_string(&self, expression: &str) -> Result<String, RuntimeError> {
         let mut params = runtime::EvaluateParams::new(expression);
@@ -1153,6 +1310,9 @@ impl LiveBrowser {
 
     /// Gracefully closes the target, CDP connection, and Chromium process.
     pub async fn close(mut self) -> Result<(), RuntimeError> {
+        if let Some(handle) = self.screencast_task.take() {
+            handle.abort();
+        }
         if let Some(handle) = self.telemetry_task.take() {
             handle.abort();
         }
@@ -1332,7 +1492,38 @@ mod tests {
     }
 
     #[test]
-    fn compute_ax_depths_skips_document_generic_and_ignored_ancestors() {
+    fn order_ax_nodes_dfs_skips_non_structural_ancestors_and_fixes_out_of_order_children() {
+        let mut root = make_ax_node("root", None, "RootWebArea", false);
+        root.child_ids = Some(vec!["main".to_string()]);
+        let mut main = make_ax_node("main", Some("root"), "main", false);
+        main.child_ids = Some(vec!["stat".to_string(), "search_form".to_string()]);
+        let mut stat = make_ax_node("stat", Some("main"), "region", false);
+        stat.child_ids = Some(vec!["counter".to_string()]);
+        let search_form = make_ax_node("search_form", Some("main"), "form", false);
+        // Intentionally serialized AFTER `search_form` even though its parent is `stat`.
+        let counter = make_ax_node("counter", Some("stat"), "StaticText", false);
+
+        let nodes = vec![root, main, stat, search_form, counter];
+        let ordered = order_ax_nodes_dfs(&nodes);
+        let ids: Vec<(&str, usize)> = ordered
+            .iter()
+            .map(|&(idx, depth)| (nodes[idx].node_id.as_str(), depth))
+            .collect();
+
+        assert_eq!(
+            ids,
+            vec![
+                ("root", 0),
+                ("main", 0),
+                ("stat", 1),
+                ("counter", 2),
+                ("search_form", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn order_ax_nodes_dfs_skips_document_generic_and_ignored_ancestors() {
         let nodes = vec![
             make_ax_node("root", None, "RootWebArea", false),
             make_ax_node("main", Some("root"), "main", false),
@@ -1342,11 +1533,9 @@ mod tests {
             make_ax_node("link", Some("card"), "link", false),
         ];
 
-        let depths = compute_ax_depths(&nodes);
-        assert_eq!(depths.get("root"), Some(&0));
-        assert_eq!(depths.get("main"), Some(&0));
-        assert_eq!(depths.get("card"), Some(&1));
-        assert_eq!(depths.get("link"), Some(&2));
+        let ordered = order_ax_nodes_dfs(&nodes);
+        let depths: Vec<usize> = ordered.into_iter().map(|(_, d)| d).collect();
+        assert_eq!(depths, vec![0, 0, 1, 1, 1, 2]);
     }
 
     #[test]
@@ -1382,6 +1571,25 @@ mod tests {
                 status: Some(302),
                 url: "http://localhost/old".to_string(),
             }]
+        );
+    }
+
+    #[test]
+    fn unknown_ref_error_mentions_stale_reload_and_snapshot() {
+        let err = RuntimeError::UnknownRef("e42".to_string());
+        let msg = err.to_string();
+        assert!(msg.contains("e42"), "message should include ref id: {msg}");
+        assert!(
+            msg.contains("stale"),
+            "message should mention stale refs: {msg}"
+        );
+        assert!(
+            msg.contains("reload"),
+            "message should mention reload invalidation: {msg}"
+        );
+        assert!(
+            msg.contains("vector_snapshot"),
+            "message should instruct caller to run vector_snapshot: {msg}"
         );
     }
 }

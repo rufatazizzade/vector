@@ -36,10 +36,10 @@ impl Default for Viewport {
 }
 
 /// Configuration for a browser context (emulation, locale, timezone, headers).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextConfig {
-    /// Initial viewport dimensions.
-    #[serde(default)]
+    /// Initial viewport dimensions. Defaults to `1280x720`.
+    #[serde(default = "default_viewport")]
     pub viewport: Option<Viewport>,
     /// Custom `User-Agent` string override.
     #[serde(default)]
@@ -56,6 +56,24 @@ pub struct ContextConfig {
     /// Additional HTTP headers sent with requests.
     #[serde(default)]
     pub extra_headers: BTreeMap<String, String>,
+}
+
+#[allow(clippy::unnecessary_wraps)] // Required by serde(default = "...").
+fn default_viewport() -> Option<Viewport> {
+    Some(Viewport::default())
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            viewport: default_viewport(),
+            user_agent: None,
+            locale: None,
+            timezone: None,
+            ignore_https_errors: false,
+            extra_headers: BTreeMap::new(),
+        }
+    }
 }
 
 /// Configuration for launching a Chromium browser subprocess.
@@ -231,8 +249,37 @@ mod tests {
         assert!(args.contains(&"--disable-dev-shm-usage".to_string()));
         assert!(args.contains(&"--no-first-run".to_string()));
         assert!(args.contains(&"--disable-extensions".to_string()));
+        assert!(args.contains(&"--window-size=1280,720".to_string()));
         assert!(!args.contains(&"--no-sandbox".to_string()));
         assert_eq!(args.last().map(String::as_str), Some("about:blank"));
+    }
+
+    #[test]
+    fn default_viewport_is_1280x720_and_can_be_disabled() {
+        let default_cfg = LaunchConfig::default();
+        assert_eq!(
+            default_cfg.context.viewport,
+            Some(Viewport {
+                width: 1280,
+                height: 720,
+                device_scale_factor: 1.0,
+            })
+        );
+        assert!(default_cfg
+            .build_args()
+            .contains(&"--window-size=1280,720".to_string()));
+
+        let no_vp_cfg = LaunchConfig {
+            context: ContextConfig {
+                viewport: None,
+                ..ContextConfig::default()
+            },
+            ..LaunchConfig::default()
+        };
+        assert!(!no_vp_cfg
+            .build_args()
+            .iter()
+            .any(|a| a.starts_with("--window-size=")));
     }
 
     #[test]
