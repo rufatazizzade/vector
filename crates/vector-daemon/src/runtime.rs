@@ -253,6 +253,79 @@ struct ProbePayload {
     height: f64,
 }
 
+/// Document HTTP status and redirect hops captured during a navigation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NavigationInfo {
+    /// Final destination URL after any redirects.
+    pub url: String,
+    /// HTTP status code of the final document response, if observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// Ordered redirect hops (`3xx`) observed prior to the final document response.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirects: Vec<RedirectHop>,
+}
+
+/// Single HTTP redirect hop captured from CDP `Network.requestWillBeSent`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RedirectHop {
+    /// HTTP status code of the redirect response (e.g. `301`, `302`, `307`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// Redirect source URL.
+    pub url: String,
+}
+
+#[derive(Debug, Default)]
+struct NavTracker {
+    http_status: Option<u16>,
+    redirects: Vec<RedirectHop>,
+}
+
+impl NavTracker {
+    fn reset(&mut self) {
+        self.http_status = None;
+        self.redirects.clear();
+    }
+
+    fn record_event(&mut self, method: &str, params: &serde_json::Value) {
+        let is_document = params
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|t| t == "Document");
+        if !is_document {
+            return;
+        }
+        match method {
+            "Network.requestWillBeSent" => {
+                if let Some(redirect) = params.get("redirectResponse") {
+                    let status = redirect
+                        .get("status")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|s| u16::try_from(s).ok());
+                    if let Some(url) = redirect.get("url").and_then(serde_json::Value::as_str) {
+                        self.redirects.push(RedirectHop {
+                            status,
+                            url: url.to_string(),
+                        });
+                    }
+                }
+            }
+            "Network.responseReceived" => {
+                if let Some(status) = params
+                    .get("response")
+                    .and_then(|r| r.get("status"))
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|s| u16::try_from(s).ok())
+                {
+                    self.http_status = Some(status);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Live headless/headful Chromium session controlled directly over CDP.
 #[derive(Debug)]
 pub struct LiveBrowser {
@@ -264,6 +337,7 @@ pub struct LiveBrowser {
     last_snapshot: Option<SemanticSnapshot>,
     telemetry: Arc<Mutex<TelemetryBuffer>>,
     telemetry_cursor: u64,
+    nav_tracker: Arc<Mutex<NavTracker>>,
     telemetry_task: Option<JoinHandle<()>>,
 }
 
@@ -294,6 +368,8 @@ impl LiveBrowser {
 
         let telemetry = Arc::new(Mutex::new(TelemetryBuffer::default()));
         let telemetry_bg = Arc::clone(&telemetry);
+        let nav_tracker = Arc::new(Mutex::new(NavTracker::default()));
+        let nav_tracker_bg = Arc::clone(&nav_tracker);
         let mut events = client.subscribe_events();
         let watched_session = session_id.clone();
         let telemetry_task = tokio::spawn(async move {
@@ -308,8 +384,15 @@ impl LiveBrowser {
                         .map_or(0, |d| d.as_millis()),
                 )
                 .unwrap_or(u64::MAX);
+                let method = evt.method.as_str();
+                if matches!(
+                    method,
+                    "Network.requestWillBeSent" | "Network.responseReceived"
+                ) {
+                    nav_tracker_bg.lock().await.record_event(method, &params);
+                }
                 let mut buf = telemetry_bg.lock().await;
-                match evt.method.as_str() {
+                match method {
                     "Runtime.consoleAPICalled" => {
                         let level_str =
                             params.get("type").and_then(|v| v.as_str()).unwrap_or("log");
@@ -428,6 +511,7 @@ impl LiveBrowser {
             last_snapshot: None,
             telemetry,
             telemetry_cursor: 0,
+            nav_tracker,
             telemetry_task: Some(telemetry_task),
         })
     }
@@ -476,6 +560,19 @@ impl LiveBrowser {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         self.current_url().await
+    }
+
+    /// Navigates to `url` and returns the final URL along with the document HTTP status
+    /// code and any `3xx` redirect hops observed during navigation.
+    pub async fn navigate_with_info(&mut self, url: &str) -> Result<NavigationInfo, RuntimeError> {
+        self.nav_tracker.lock().await.reset();
+        let final_url = self.navigate(url).await?;
+        let tracker = self.nav_tracker.lock().await;
+        Ok(NavigationInfo {
+            url: final_url,
+            http_status: tracker.http_status,
+            redirects: tracker.redirects.clone(),
+        })
     }
 
     /// Returns the current page URL.
@@ -1206,5 +1303,41 @@ mod tests {
         assert_eq!(depths.get("main"), Some(&0));
         assert_eq!(depths.get("card"), Some(&1));
         assert_eq!(depths.get("link"), Some(&2));
+    }
+
+    #[test]
+    fn nav_tracker_records_document_redirects_and_final_status() {
+        let mut tracker = NavTracker::default();
+        tracker.record_event(
+            "Network.requestWillBeSent",
+            &serde_json::json!({
+                "type": "Document",
+                "redirectResponse": { "status": 302, "url": "http://localhost/old" }
+            }),
+        );
+        // Non-document subresource should be ignored.
+        tracker.record_event(
+            "Network.responseReceived",
+            &serde_json::json!({
+                "type": "XHR",
+                "response": { "status": 404 }
+            }),
+        );
+        tracker.record_event(
+            "Network.responseReceived",
+            &serde_json::json!({
+                "type": "Document",
+                "response": { "status": 200 }
+            }),
+        );
+
+        assert_eq!(tracker.http_status, Some(200));
+        assert_eq!(
+            tracker.redirects,
+            vec![RedirectHop {
+                status: Some(302),
+                url: "http://localhost/old".to_string(),
+            }]
+        );
     }
 }

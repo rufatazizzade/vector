@@ -309,8 +309,9 @@ pub async fn handle_request_async(
             let Some(browser) = state.browser.as_mut() else {
                 return DaemonResponse::err(id, "live browser unavailable");
             };
-            match browser.navigate(&target_url).await {
-                Ok(final_url) => {
+            match browser.navigate_with_info(&target_url).await {
+                Ok(info) => {
+                    let final_url = info.url;
                     state.current_url = Some(final_url.clone());
                     state.actions.push(format!("open {final_url}"));
                     record_trace_step(
@@ -324,7 +325,15 @@ pub async fn handle_request_async(
                         &final_url,
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                     );
-                    DaemonResponse::ok(id, json!({ "url": final_url, "status": "opened" }))
+                    DaemonResponse::ok(
+                        id,
+                        json!({
+                            "url": final_url,
+                            "status": "opened",
+                            "http_status": info.http_status,
+                            "redirects": info.redirects,
+                        }),
+                    )
                 }
                 Err(err) => DaemonResponse::err(id, err.to_string()),
             }
