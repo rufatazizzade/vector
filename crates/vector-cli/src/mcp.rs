@@ -134,6 +134,10 @@ pub fn tool_definitions() -> Value {
                     "ref": {
                         "type": "string",
                         "description": "Semantic element ref from a snapshot."
+                    },
+                    "settle_ms": {
+                        "type": "integer",
+                        "description": "Optional milliseconds to wait for animations/fonts before capturing/returning."
                     }
                 },
                 "required": ["ref"]
@@ -235,7 +239,12 @@ pub fn tool_definitions() -> Value {
             "description": "Capture a PNG screenshot of the current page for visual inspection.",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "settle_ms": {
+                        "type": "integer",
+                        "description": "Optional milliseconds to wait for animations/fonts before capturing/returning."
+                    }
+                },
                 "required": []
             }
         },
@@ -517,16 +526,52 @@ pub fn is_daemon_unreachable(message: &str) -> bool {
         || lower.contains("os error 2")
 }
 
+/// Maximum allowed settle wait (milliseconds) before screenshot or post-action snapshot.
+pub const MAX_SETTLE_MS: u64 = 10_000;
+
+/// Parse a `VECTOR_HEADFUL` environment variable value.
+///
+/// Treats `"1"`, `"true"`, and `"yes"` (ASCII case-insensitive, trimmed) as headful (`true`).
+pub fn parse_headful_flag(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
+fn headful_requested_from_env() -> bool {
+    parse_headful_flag(std::env::var("VECTOR_HEADFUL").ok().as_deref())
+}
+
+/// Parse an optional `settle_ms` argument, defaulting to `0` and capping at [`MAX_SETTLE_MS`].
+pub fn parse_settle_ms(params: &Value) -> u64 {
+    params
+        .get("arguments")
+        .and_then(|a| a.get("settle_ms"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(MAX_SETTLE_MS)
+}
+
 /// Spawn `vector --socket <path> daemon start` detached and wait until it responds to `Status`.
-async fn ensure_daemon_running(client: &DaemonClient, socket_path: &Path) -> Result<(), String> {
+///
+/// Returns the `headless` mode used when launching the daemon.
+async fn ensure_daemon_running(client: &DaemonClient, socket_path: &Path) -> Result<bool, String> {
     let exe = std::env::current_exe()
         .map_err(|err| format!("failed to locate vector binary for daemon auto-start: {err}"))?;
 
-    let mut child = Command::new(exe)
-        .arg("--socket")
+    let headful = headful_requested_from_env();
+    let mut cmd = Command::new(exe);
+    cmd.arg("--socket")
         .arg(socket_path)
         .arg("daemon")
-        .arg("start")
+        .arg("start");
+    if headful {
+        cmd.arg("--headful");
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -536,7 +581,7 @@ async fn ensure_daemon_running(client: &DaemonClient, socket_path: &Path) -> Res
     let deadline = Instant::now() + DAEMON_START_TIMEOUT;
     loop {
         if client.send(DaemonCommand::Status).await.is_ok() {
-            return Ok(());
+            return Ok(!headful);
         }
 
         match child.try_wait() {
@@ -569,9 +614,9 @@ async fn send_with_autostart(
     client: &DaemonClient,
     socket_path: Option<&Path>,
     command: DaemonCommand,
-) -> Result<DaemonResponse, String> {
+) -> Result<(DaemonResponse, Option<bool>), String> {
     match client.send(command.clone()).await {
-        Ok(resp) => Ok(resp),
+        Ok(resp) => Ok((resp, None)),
         Err(err) => {
             let msg = err.to_string();
             let Some(path) = socket_path else {
@@ -580,11 +625,12 @@ async fn send_with_autostart(
             if !is_daemon_unreachable(&msg) {
                 return Err(msg);
             }
-            ensure_daemon_running(client, path).await?;
-            client
+            let headless = ensure_daemon_running(client, path).await?;
+            let resp = client
                 .send(command)
                 .await
-                .map_err(|retry_err| retry_err.to_string())
+                .map_err(|retry_err| retry_err.to_string())?;
+            Ok((resp, Some(headless)))
         }
     }
 }
@@ -626,10 +672,64 @@ fn is_action_command(cmd: &DaemonCommand) -> bool {
     )
 }
 
-/// Produce a compact diff between two rendered snapshots.
+/// Strip a leading `@eN` or `[eN]` element ref token while preserving indentation,
+/// role, accessible name, and state flags so ref renumbering does not cause spurious diffs.
+pub fn normalize_snapshot_line(line: &str) -> String {
+    let trimmed_start = line.trim_start();
+    let indent_len = line.len() - trimmed_start.len();
+    let indent = &line[..indent_len];
+
+    let stripped = if let Some(after_at) = trimmed_start.strip_prefix("@e") {
+        let digits = after_at.chars().take_while(char::is_ascii_digit).count();
+        if digits > 0 {
+            let rest = &after_at[digits..];
+            if rest.is_empty() {
+                Some("")
+            } else if rest.starts_with(char::is_whitespace) {
+                Some(rest.trim_start())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if let Some(after_bracket) = trimmed_start.strip_prefix("[e") {
+        let digits = after_bracket
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .count();
+        if digits > 0 {
+            let rest = &after_bracket[digits..];
+            if let Some(after_close) = rest.strip_prefix(']') {
+                if after_close.is_empty() {
+                    Some("")
+                } else if after_close.starts_with(char::is_whitespace) {
+                    Some(after_close.trim_start())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    match stripped {
+        Some(rest) => format!("{indent}{rest}"),
+        None => line.to_string(),
+    }
+}
+
+/// Produce a compact structural diff between two rendered snapshots.
 ///
-/// If the `URL:` header changed, returns `next` in full so callers always get
-/// complete context after navigation.
+/// Leading `@eN` / `[eN]` refs are normalized during comparison so simple ref
+/// renumbering does not emit full-page diffs. Actual current refs are preserved
+/// in emitted lines. If the `URL:` header changed, returns `next` in full so
+/// callers always get complete context after navigation.
 pub fn compute_snapshot_diff(prev: &str, next: &str) -> String {
     let prev_url = prev.lines().find(|l| l.starts_with("URL:"));
     let next_url = next.lines().find(|l| l.starts_with("URL:"));
@@ -637,19 +737,47 @@ pub fn compute_snapshot_diff(prev: &str, next: &str) -> String {
         return next.to_string();
     }
 
-    let prev_set: std::collections::HashSet<&str> = prev.lines().collect();
-    let next_set: std::collections::HashSet<&str> = next.lines().collect();
+    let mut prev_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for line in prev.lines() {
+        *prev_counts
+            .entry(normalize_snapshot_line(line))
+            .or_insert(0) += 1;
+    }
+
+    let mut next_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for line in next.lines() {
+        *next_counts
+            .entry(normalize_snapshot_line(line))
+            .or_insert(0) += 1;
+    }
+
+    let mut remaining_next = next_counts;
     let mut lines = Vec::new();
     for line in prev.lines() {
-        if !next_set.contains(line) {
-            lines.push(format!("- {line}"));
+        let norm = normalize_snapshot_line(line);
+        if let Some(count) = remaining_next.get_mut(&norm) {
+            if *count > 0 {
+                *count -= 1;
+                continue;
+            }
         }
+        lines.push(format!("- {line}"));
     }
+
+    let mut remaining_prev = prev_counts;
     for line in next.lines() {
-        if !prev_set.contains(line) {
-            lines.push(format!("+ {line}"));
+        let norm = normalize_snapshot_line(line);
+        if let Some(count) = remaining_prev.get_mut(&norm) {
+            if *count > 0 {
+                *count -= 1;
+                continue;
+            }
         }
+        lines.push(format!("+ {line}"));
     }
+
     if lines.is_empty() {
         "(no changes)".to_string()
     } else {
@@ -687,6 +815,26 @@ pub async fn handle_mcp_request_with_state(
     socket_path: Option<&Path>,
     last_snapshot: &mut Option<String>,
 ) -> Option<JsonRpcResponse> {
+    let mut daemon_headless = None;
+    handle_mcp_request_with_session(
+        req,
+        client,
+        socket_path,
+        last_snapshot,
+        &mut daemon_headless,
+    )
+    .await
+}
+
+/// Handle any MCP JSON-RPC 2.0 request with optional daemon auto-start, cached
+/// previous snapshot state, and tracked daemon headless mode for `vector_open`.
+pub async fn handle_mcp_request_with_session(
+    req: &JsonRpcRequest,
+    client: &DaemonClient,
+    socket_path: Option<&Path>,
+    last_snapshot: &mut Option<String>,
+    daemon_headless: &mut Option<bool>,
+) -> Option<JsonRpcResponse> {
     req.id.as_ref()?;
 
     if req.method != "tools/call" {
@@ -706,12 +854,37 @@ pub async fn handle_mcp_request_with_state(
     };
 
     let want_snapshot = parse_snapshot_mode(&req.params);
+    let settle_ms = parse_settle_ms(&req.params);
     let capture_after = is_action_command(&command) && want_snapshot != SnapshotMode::None;
     let is_direct_snapshot = matches!(command, DaemonCommand::Snapshot);
+    let is_open = matches!(command, DaemonCommand::Open { .. });
+    let is_screenshot = matches!(command, DaemonCommand::Screenshot);
+    let is_click = matches!(command, DaemonCommand::Click { .. });
+
+    if is_screenshot && settle_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+    }
 
     let response = match send_with_autostart(client, socket_path, command).await {
-        Ok(mut daemon_resp) => {
-            if daemon_resp.ok && is_direct_snapshot {
+        Ok((mut daemon_resp, started_headless)) => {
+            if let Some(headless) = started_headless {
+                *daemon_headless = Some(headless);
+            }
+            if daemon_resp.ok && is_open {
+                if let Some(Value::Object(map)) = daemon_resp.result.as_mut() {
+                    if let Some(headless) = *daemon_headless {
+                        map.insert("headless".to_string(), Value::Bool(headless));
+                    } else {
+                        map.insert("headless".to_string(), Value::Null);
+                        map.insert(
+                            "headless_note".to_string(),
+                            Value::String(
+                                "unknown (daemon was already running externally)".to_string(),
+                            ),
+                        );
+                    }
+                }
+            } else if daemon_resp.ok && is_direct_snapshot {
                 if let Some(text) = daemon_resp
                     .result
                     .as_ref()
@@ -721,9 +894,15 @@ pub async fn handle_mcp_request_with_state(
                     *last_snapshot = Some(text.to_string());
                 }
             } else if daemon_resp.ok && capture_after {
-                if let Ok(snap_resp) =
+                if is_click && settle_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+                }
+                if let Ok((snap_resp, snap_headless)) =
                     send_with_autostart(client, socket_path, DaemonCommand::Snapshot).await
                 {
+                    if let Some(headless) = snap_headless {
+                        *daemon_headless = Some(headless);
+                    }
                     if let Some(next_text) = snap_resp
                         .result
                         .as_ref()
@@ -767,6 +946,7 @@ pub async fn run_mcp_stdio(socket_path: impl Into<PathBuf>) -> anyhow::Result<()
     let socket_path = socket_path.into();
     let client = DaemonClient::new(&socket_path);
     let mut last_snapshot: Option<String> = None;
+    let mut daemon_headless: Option<bool> = None;
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
@@ -785,8 +965,14 @@ pub async fn run_mcp_stdio(socket_path: impl Into<PathBuf>) -> anyhow::Result<()
 
         let maybe_response = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
             Ok(req) => {
-                handle_mcp_request_with_state(&req, &client, Some(&socket_path), &mut last_snapshot)
-                    .await
+                handle_mcp_request_with_session(
+                    &req,
+                    &client,
+                    Some(&socket_path),
+                    &mut last_snapshot,
+                    &mut daemon_headless,
+                )
+                .await
             }
             Err(err) => Some(JsonRpcResponse::err(
                 None,
@@ -1122,6 +1308,119 @@ mod tests {
             let prop = &tool["inputSchema"]["properties"]["snapshot"];
             assert_eq!(prop["type"], json!("string"));
             assert_eq!(prop["enum"], json!(["none", "diff", "full"]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_diff_ignores_shifted_refs_and_keeps_real_changes() {
+        assert_eq!(
+            normalize_snapshot_line("  @e10 button \"Submit\" [disabled]"),
+            "  button \"Submit\" [disabled]"
+        );
+        assert_eq!(
+            normalize_snapshot_line("  [e10] button \"Submit\""),
+            "  button \"Submit\""
+        );
+        assert_eq!(normalize_snapshot_line("@e10"), "");
+        assert_eq!(normalize_snapshot_line("[e10]"), "");
+        assert_eq!(normalize_snapshot_line("@email foo"), "@email foo");
+        assert_eq!(normalize_snapshot_line("[error] failed"), "[error] failed");
+
+        let prev = "\
+URL: http://localhost/app
+Title: App
+  @e10 link \"Home\"
+  @e11 button \"Save\"
+  @e12 text \"Idle\"";
+        let shifted_only = "\
+URL: http://localhost/app
+Title: App
+  @e11 link \"Home\"
+  @e12 button \"Save\"
+  @e13 text \"Idle\"";
+        assert_eq!(compute_snapshot_diff(prev, shifted_only), "(no changes)");
+
+        let inserted = "\
+URL: http://localhost/app
+Title: App
+  @e10 text \"Banner\"
+  @e11 link \"Home\"
+  @e12 button \"Save\"
+  @e13 text \"Idle\"";
+        assert_eq!(
+            compute_snapshot_diff(prev, inserted),
+            "+   @e10 text \"Banner\""
+        );
+
+        let changed = "\
+URL: http://localhost/app
+Title: App
+  @e11 link \"Home\"
+  @e12 button \"Save\" [disabled]";
+        assert_eq!(
+            compute_snapshot_diff(prev, changed),
+            "-   @e11 button \"Save\"\n-   @e12 text \"Idle\"\n+   @e12 button \"Save\" [disabled]"
+        );
+    }
+
+    #[test]
+    fn parses_vector_headful_flag() {
+        assert!(parse_headful_flag(Some("1")));
+        assert!(parse_headful_flag(Some("true")));
+        assert!(parse_headful_flag(Some("TRUE")));
+        assert!(parse_headful_flag(Some("Yes")));
+        assert!(parse_headful_flag(Some("  yes  ")));
+        assert!(!parse_headful_flag(Some("0")));
+        assert!(!parse_headful_flag(Some("false")));
+        assert!(!parse_headful_flag(Some("no")));
+        assert!(!parse_headful_flag(Some("")));
+        assert!(!parse_headful_flag(Some("maybe")));
+        assert!(!parse_headful_flag(None));
+    }
+
+    #[test]
+    fn parses_settle_ms_and_advertises_in_schemas() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(parse_settle_ms(&json!({ "name": "vector_screenshot" })), 0);
+        assert_eq!(
+            parse_settle_ms(&json!({
+                "name": "vector_screenshot",
+                "arguments": { "settle_ms": 250 }
+            })),
+            250
+        );
+        assert_eq!(
+            parse_settle_ms(&json!({
+                "name": "vector_screenshot",
+                "arguments": { "settle_ms": 50_000 }
+            })),
+            MAX_SETTLE_MS
+        );
+        assert_eq!(
+            parse_settle_ms(&json!({
+                "name": "vector_click",
+                "arguments": { "ref": "@e1", "settle_ms": -5 }
+            })),
+            0
+        );
+        assert_eq!(
+            parse_settle_ms(&json!({
+                "name": "vector_click",
+                "arguments": { "ref": "@e1", "settle_ms": "fast" }
+            })),
+            0
+        );
+
+        let defs = tool_definitions();
+        let arr = defs.as_array().ok_or("expected tools array")?;
+        for name in ["vector_screenshot", "vector_click"] {
+            let tool = arr
+                .iter()
+                .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
+                .ok_or_else(|| format!("missing tool {name}"))?;
+            let prop = &tool["inputSchema"]["properties"]["settle_ms"];
+            assert_eq!(prop["type"], json!("integer"));
+            assert!(prop["description"].is_string());
         }
         Ok(())
     }
