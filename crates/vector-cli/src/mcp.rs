@@ -1,11 +1,19 @@
 //! Minimal MCP JSON-RPC 2.0 stdio server for the Vector browser runtime.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use vector_daemon::{DaemonClient, DaemonCommand};
+use vector_daemon::{DaemonClient, DaemonCommand, DaemonResponse};
+
+/// Poll interval while waiting for an auto-started daemon socket to become ready.
+const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Maximum time to wait for an auto-started daemon to accept `Status` requests.
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// MCP protocol version advertised during `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -294,10 +302,103 @@ pub fn handle_static_request(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
     Some(response)
 }
 
+/// Return `true` when a daemon client error indicates the daemon socket is not running.
+pub fn is_daemon_unreachable(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("connection refused")
+        || lower.contains("os error 61")
+        || lower.contains("os error 111")
+        || lower.contains("no such file or directory")
+        || lower.contains("os error 2")
+}
+
+/// Spawn `vector --socket <path> daemon start` detached and wait until it responds to `Status`.
+async fn ensure_daemon_running(client: &DaemonClient, socket_path: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|err| format!("failed to locate vector binary for daemon auto-start: {err}"))?;
+
+    let mut child = Command::new(exe)
+        .arg("--socket")
+        .arg(socket_path)
+        .arg("daemon")
+        .arg("start")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("failed to auto-start vector daemon: {err}"))?;
+
+    let deadline = Instant::now() + DAEMON_START_TIMEOUT;
+    loop {
+        if client.send(DaemonCommand::Status).await.is_ok() {
+            return Ok(());
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(format!(
+                    "vector daemon exited unexpectedly during auto-start ({status}); run `vector daemon start` to inspect errors"
+                ));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed to check auto-started vector daemon status: {err}"
+                ));
+            }
+        }
+
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for vector daemon on {} after {}s; run `vector daemon start` to inspect errors",
+                socket_path.display(),
+                DAEMON_START_TIMEOUT.as_secs()
+            ));
+        }
+
+        tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+    }
+}
+
+async fn send_with_autostart(
+    client: &DaemonClient,
+    socket_path: Option<&Path>,
+    command: DaemonCommand,
+) -> Result<DaemonResponse, String> {
+    match client.send(command.clone()).await {
+        Ok(resp) => Ok(resp),
+        Err(err) => {
+            let msg = err.to_string();
+            let Some(path) = socket_path else {
+                return Err(msg);
+            };
+            if !is_daemon_unreachable(&msg) {
+                return Err(msg);
+            }
+            ensure_daemon_running(client, path).await?;
+            client
+                .send(command)
+                .await
+                .map_err(|retry_err| retry_err.to_string())
+        }
+    }
+}
+
 /// Handle any MCP JSON-RPC 2.0 request, dispatching `tools/call` to the daemon client.
+#[allow(dead_code)]
 pub async fn handle_mcp_request(
     req: &JsonRpcRequest,
     client: &DaemonClient,
+) -> Option<JsonRpcResponse> {
+    handle_mcp_request_with_socket(req, client, None).await
+}
+
+/// Handle any MCP JSON-RPC 2.0 request, lazily auto-starting the daemon on `socket_path`
+/// when `tools/call` fails because the daemon is unreachable.
+pub async fn handle_mcp_request_with_socket(
+    req: &JsonRpcRequest,
+    client: &DaemonClient,
+    socket_path: Option<&Path>,
 ) -> Option<JsonRpcResponse> {
     req.id.as_ref()?;
 
@@ -317,7 +418,7 @@ pub async fn handle_mcp_request(
         }
     };
 
-    let response = match client.send(command).await {
+    let response = match send_with_autostart(client, socket_path, command).await {
         Ok(daemon_resp) => {
             let text = serde_json::to_string(&daemon_resp)
                 .unwrap_or_else(|err| format!("{{\"ok\":false,\"error\":\"{err}\"}}"));
@@ -329,10 +430,10 @@ pub async fn handle_mcp_request(
                 }),
             )
         }
-        Err(err) => JsonRpcResponse::ok(
+        Err(err_msg) => JsonRpcResponse::ok(
             req.id.clone(),
             json!({
-                "content": [{ "type": "text", "text": err.to_string() }],
+                "content": [{ "type": "text", "text": err_msg }],
                 "isError": true
             }),
         ),
@@ -343,7 +444,8 @@ pub async fn handle_mcp_request(
 
 /// Run the MCP JSON-RPC 2.0 server loop over standard input and output.
 pub async fn run_mcp_stdio(socket_path: impl Into<PathBuf>) -> anyhow::Result<()> {
-    let client = DaemonClient::new(socket_path);
+    let socket_path = socket_path.into();
+    let client = DaemonClient::new(&socket_path);
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
@@ -361,7 +463,7 @@ pub async fn run_mcp_stdio(socket_path: impl Into<PathBuf>) -> anyhow::Result<()
         }
 
         let maybe_response = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
-            Ok(req) => handle_mcp_request(&req, &client).await,
+            Ok(req) => handle_mcp_request_with_socket(&req, &client, Some(&socket_path)).await,
             Err(err) => Some(JsonRpcResponse::err(
                 None,
                 -32700,
@@ -557,5 +659,20 @@ mod tests {
             "arguments": {}
         }));
         assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn detects_unreachable_daemon_errors() {
+        assert!(is_daemon_unreachable(
+            "daemon I/O error: Connection refused (os error 61)"
+        ));
+        assert!(is_daemon_unreachable(
+            "daemon I/O error: connection refused (os error 111)"
+        ));
+        assert!(is_daemon_unreachable(
+            "daemon I/O error: No such file or directory (os error 2)"
+        ));
+        assert!(!is_daemon_unreachable("navigation timed out after 30s"));
+        assert!(!is_daemon_unreachable("invalid ref: @e99"));
     }
 }
