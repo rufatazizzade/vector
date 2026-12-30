@@ -5,6 +5,7 @@ pub mod audit;
 pub mod error;
 pub mod flake;
 pub mod heal;
+pub mod heal_evidence;
 pub mod loop_guard;
 pub mod openai;
 pub mod playwright_json;
@@ -21,6 +22,7 @@ pub use flake::{diagnose_flake, FlakeCause, FlakeDiagnosis, FlakeSignals};
 pub use heal::{
     format_unified_diff, heal_locator, propose_heals, BrokenLocator, HealPatch, HealProposal,
 };
+pub use heal_evidence::{HealEvidence, DEFAULT_AMBIGUITY_MARGIN};
 pub use loop_guard::LoopGuard;
 pub use openai::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 pub use playwright_json::parse_playwright_json;
