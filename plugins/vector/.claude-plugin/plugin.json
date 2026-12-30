@@ -1,0 +1,23 @@
+{
+  "name": "vector",
+  "displayName": "Vector",
+  "version": "0.6.0",
+  "description": "AI-native Rust CDP browser runtime for agentic browsing, zero-LLM Playwright compilation, self-healing locators, and autonomous QA audits.",
+  "author": {
+    "name": "Rufat Azizzade",
+    "url": "https://github.com/rufatazizzade"
+  },
+  "homepage": "https://github.com/rufatazizzade/vector",
+  "repository": "https://github.com/rufatazizzade/vector",
+  "license": "MIT",
+  "keywords": [
+    "browser",
+    "cdp",
+    "playwright",
+    "mcp",
+    "testing",
+    "qa",
+    "self-healing",
+    "rust"
+  ]
+}
