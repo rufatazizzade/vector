@@ -42,6 +42,59 @@ fn map_key_spec(key: &str) -> (Option<String>, Option<i64>, Option<String>) {
     }
 }
 
+const MAX_SNAPSHOT_DEPTH: usize = 12;
+
+fn is_structural_indent_role(role: &str) -> bool {
+    let r = SemanticRole::from_ax_role(role);
+    !matches!(
+        r,
+        SemanticRole::Document
+            | SemanticRole::Generic
+            | SemanticRole::Presentation
+            | SemanticRole::None
+    )
+}
+
+/// Compute compact visual indentation depth for each AX node, skipping
+/// ignored nodes and empty `generic`/`none`/`document` wrapper ancestors.
+fn compute_ax_depths(nodes: &[accessibility::AxNode]) -> HashMap<String, usize> {
+    let meta: HashMap<&str, (Option<&str>, bool)> = nodes
+        .iter()
+        .map(|n| {
+            let role = n
+                .role
+                .as_ref()
+                .and_then(|v| v.value.as_ref())
+                .and_then(|v| v.as_str())
+                .unwrap_or("generic");
+            let counts = !n.ignored && is_structural_indent_role(role);
+            (n.node_id.as_str(), (n.parent_id.as_deref(), counts))
+        })
+        .collect();
+
+    let mut depths = HashMap::with_capacity(nodes.len());
+    for node in nodes {
+        let mut depth: usize = 0;
+        let mut cur = node.parent_id.as_deref();
+        let mut hops = 0usize;
+        while let Some(parent_id) = cur {
+            if hops >= 128 || depth >= MAX_SNAPSHOT_DEPTH {
+                break;
+            }
+            hops += 1;
+            let Some(&(next_parent, counts)) = meta.get(parent_id) else {
+                break;
+            };
+            if counts {
+                depth += 1;
+            }
+            cur = next_parent;
+        }
+        depths.insert(node.node_id.clone(), depth);
+    }
+    depths
+}
+
 /// Errors produced by [`LiveBrowser`].
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -430,6 +483,56 @@ impl LiveBrowser {
         self.eval_string("window.location.href").await
     }
 
+    /// Reloads the current page and waits for `readyState` to settle.
+    pub async fn reload(&mut self) -> Result<String, RuntimeError> {
+        let _ = self.eval_string("window.location.reload(); 'ok'").await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(state) = self.eval_string("document.readyState").await {
+                if state == "complete" || state == "interactive" {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.current_url().await
+    }
+
+    /// Waits for visible text, a CSS selector, or `document.readyState === 'complete'`.
+    pub async fn wait_for(
+        &mut self,
+        text: Option<&str>,
+        selector: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<(), RuntimeError> {
+        let clamped_ms = timeout_ms.clamp(100, 30_000);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(clamped_ms);
+
+        let expr = if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
+            let encoded = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".to_string());
+            format!("Boolean(document.querySelector({encoded})) ? 'ready' : 'pending'")
+        } else if let Some(txt) = text.filter(|s| !s.is_empty()) {
+            let encoded = serde_json::to_string(txt).unwrap_or_else(|_| "\"\"".to_string());
+            format!("((document.body && document.body.innerText) || '').includes({encoded}) ? 'ready' : 'pending'")
+        } else {
+            "document.readyState === 'complete' ? 'ready' : 'pending'".to_string()
+        };
+
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(status) = self.eval_string(&expr).await {
+                if status == "ready" {
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        Err(RuntimeError::JavaScript(format!(
+            "timed out after {clamped_ms}ms waiting for page condition"
+        )))
+    }
+
     /// Returns the current page title.
     pub async fn title(&self) -> Result<String, RuntimeError> {
         self.eval_string("document.title").await
@@ -455,6 +558,7 @@ impl LiveBrowser {
         let frame_id = self.target_id.as_str().to_string();
         let session_str = self.session_id.as_str().to_string();
 
+        let ax_depths = compute_ax_depths(&ax.nodes);
         let mut interactive_ids: HashSet<i64> = HashSet::new();
         let mut raw_nodes: Vec<RawNodeInput> = ax
             .nodes
@@ -464,6 +568,7 @@ impl LiveBrowser {
                 if node.ignored {
                     return None;
                 }
+                let depth = ax_depths.get(&node.node_id).copied().unwrap_or(0);
                 let backend_node_id = node.backend_dom_node_id?.as_i64();
                 let role_str = node
                     .role
@@ -494,6 +599,12 @@ impl LiveBrowser {
                 let mut disabled = false;
                 let mut focused = false;
                 let mut checked = None;
+                let mut selected = None;
+                let mut expanded = None;
+                let mut required = false;
+                let mut readonly = false;
+                let mut invalid = false;
+                let mut level = None;
                 if let Some(props) = node.properties {
                     for prop in props {
                         let b = prop
@@ -501,16 +612,36 @@ impl LiveBrowser {
                             .value
                             .as_ref()
                             .and_then(serde_json::Value::as_bool);
+                        let tri = prop.value.value.as_ref().and_then(|v| match v {
+                            serde_json::Value::Bool(flag) => Some(*flag),
+                            serde_json::Value::String(s) if s == "true" => Some(true),
+                            serde_json::Value::String(s) if s == "false" => Some(false),
+                            _ => None,
+                        });
                         match prop.name.as_str() {
                             "disabled" => disabled = b.unwrap_or(false),
                             "focused" => focused = b.unwrap_or(false),
-                            "checked" => {
-                                checked = prop.value.value.as_ref().and_then(|v| match v {
-                                    serde_json::Value::Bool(flag) => Some(*flag),
-                                    serde_json::Value::String(s) if s == "true" => Some(true),
-                                    serde_json::Value::String(s) if s == "false" => Some(false),
-                                    _ => None,
+                            "checked" => checked = tri,
+                            "selected" => selected = tri,
+                            "expanded" => expanded = tri,
+                            "required" => required = b.unwrap_or(false),
+                            "readonly" => readonly = b.unwrap_or(false),
+                            "invalid" => {
+                                invalid = prop.value.value.as_ref().is_some_and(|v| match v {
+                                    serde_json::Value::Bool(flag) => *flag,
+                                    serde_json::Value::String(s) => {
+                                        !s.is_empty() && !s.eq_ignore_ascii_case("false")
+                                    }
+                                    _ => false,
                                 });
+                            }
+                            "level" => {
+                                level = prop
+                                    .value
+                                    .value
+                                    .as_ref()
+                                    .and_then(serde_json::Value::as_u64)
+                                    .and_then(|n| u8::try_from(n).ok());
                             }
                             _ => {}
                         }
@@ -528,11 +659,17 @@ impl LiveBrowser {
                         enabled: !disabled,
                         focused,
                         checked,
-                        ..NodeState::default()
+                        selected,
+                        expanded,
+                        required,
+                        readonly,
+                        invalid,
+                        level,
                     },
                     ignored: false,
                     visible: true,
                     opacity: Some(1.0),
+                    depth,
                     ..RawNodeInput::default()
                 })
             })
@@ -1021,5 +1158,53 @@ impl ActionBackend for CdpActionBackend {
                     .unwrap_or_else(|| "http error or failed request".to_string()),
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_ax_node(
+        node_id: &str,
+        parent_id: Option<&str>,
+        role: &str,
+        ignored: bool,
+    ) -> accessibility::AxNode {
+        accessibility::AxNode {
+            node_id: node_id.to_string(),
+            ignored,
+            role: Some(accessibility::AxValue {
+                value_type: "role".to_string(),
+                value: Some(serde_json::Value::String(role.to_string())),
+            }),
+            chrome_role: None,
+            name: None,
+            description: None,
+            value: None,
+            properties: None,
+            parent_id: parent_id.map(str::to_string),
+            child_ids: None,
+            backend_dom_node_id: None,
+            frame_id: None,
+        }
+    }
+
+    #[test]
+    fn compute_ax_depths_skips_document_generic_and_ignored_ancestors() {
+        let nodes = vec![
+            make_ax_node("root", None, "RootWebArea", false),
+            make_ax_node("main", Some("root"), "main", false),
+            make_ax_node("wrap", Some("main"), "generic", false),
+            make_ax_node("ign", Some("wrap"), "region", true),
+            make_ax_node("card", Some("ign"), "region", false),
+            make_ax_node("link", Some("card"), "link", false),
+        ];
+
+        let depths = compute_ax_depths(&nodes);
+        assert_eq!(depths.get("root"), Some(&0));
+        assert_eq!(depths.get("main"), Some(&0));
+        assert_eq!(depths.get("card"), Some(&1));
+        assert_eq!(depths.get("link"), Some(&2));
     }
 }

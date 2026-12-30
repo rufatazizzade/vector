@@ -4,9 +4,77 @@ pub mod compiler;
 pub mod error;
 pub mod options;
 
-pub use compiler::{compile_trace, escape_ts_regex, escape_ts_string, select_locator};
+pub use compiler::{
+    compile_trace, escape_ts_regex, escape_ts_string, format_ts_value, select_locator,
+};
 pub use error::CompileError;
 pub use options::CompileOptions;
+
+#[cfg(test)]
+mod dsl_tests {
+    use super::*;
+    use vector_dom::PlaywrightLocator;
+    use vector_trace::{
+        StepOutcome, TraceAssertion, TraceDocument, TraceHeader, TraceOperation, TraceStep,
+    };
+
+    #[test]
+    fn compiles_env_var_placeholders_and_executable_assertions() {
+        let mut doc = TraceDocument::new(TraceHeader::new("Auth Flow"));
+        doc.push_step(TraceStep::new(
+            0,
+            TraceOperation::Navigate {
+                url: "${BASE_URL}".to_string(),
+            },
+            "about:blank",
+            "https://app.example.com",
+            StepOutcome::Passed,
+        ));
+        doc.push_step(
+            TraceStep::new(
+                1,
+                TraceOperation::Fill {
+                    value: "${TEST_EMAIL}".to_string(),
+                },
+                "https://app.example.com",
+                "https://app.example.com",
+                StepOutcome::Passed,
+            )
+            .with_locators(vec![PlaywrightLocator::Label {
+                text: "Email".to_string(),
+                exact: true,
+            }]),
+        );
+        doc.push_step(TraceStep::new(
+            2,
+            TraceOperation::Assert {
+                assertion: TraceAssertion::NoConsoleErrors,
+            },
+            "https://app.example.com",
+            "https://app.example.com",
+            StepOutcome::Passed,
+        ));
+        doc.push_step(TraceStep::new(
+            3,
+            TraceOperation::Assert {
+                assertion: TraceAssertion::NoFailedRequests,
+            },
+            "https://app.example.com",
+            "https://app.example.com",
+            StepOutcome::Passed,
+        ));
+
+        let ts = compile_trace(&doc, &CompileOptions::default()).unwrap_or_default();
+        assert!(ts.contains("await page.goto(process.env.BASE_URL ?? '');"));
+        assert!(ts.contains(".fill(process.env.TEST_EMAIL ?? '');"));
+        assert!(ts.contains("const consoleErrors: string[] = [];"));
+        assert!(ts.contains("const failedResponses: string[] = [];"));
+        assert!(ts.contains("expect(consoleErrors, 'no console errors').toEqual([]);"));
+        assert!(ts.contains("expect(failedResponses, 'no failed HTTP responses').toEqual([]);"));
+        assert_eq!(format_ts_value("${not-valid}"), "'${not-valid}'");
+        assert_eq!(format_ts_value("hello"), "'hello'");
+    }
+}
 
 #[cfg(test)]
 mod tests {
