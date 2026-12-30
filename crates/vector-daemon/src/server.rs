@@ -271,6 +271,22 @@ pub fn handle_request(state: &mut DaemonState, request: DaemonRequest) -> Daemon
                 }),
             )
         }
+        DaemonCommand::SetViewport {
+            width,
+            height,
+            mobile,
+        } => {
+            if width == 0 || height == 0 {
+                return DaemonResponse::err(id, "viewport width and height must be positive");
+            }
+            state.actions.push(format!("viewport {width}x{height}"));
+            DaemonResponse::ok(
+                id,
+                json!({
+                    "viewport": { "width": width, "height": height, "mobile": mobile },
+                }),
+            )
+        }
         DaemonCommand::Status => DaemonResponse::ok(
             id,
             json!({
@@ -347,9 +363,21 @@ pub async fn handle_request_async(
             match browser.snapshot_text().await {
                 Ok(text) => {
                     let url = browser.last_snapshot().map(|s| s.url.clone());
+                    let viewport = browser
+                        .viewport()
+                        .await
+                        .ok()
+                        .map(|(w, h)| json!({ "width": w, "height": h }));
                     state.current_url.clone_from(&url);
                     state.last_snapshot = Some(text.clone());
-                    DaemonResponse::ok(id, json!({ "url": url, "snapshot": text }))
+                    DaemonResponse::ok(
+                        id,
+                        json!({
+                            "url": url,
+                            "snapshot": text,
+                            "viewport": viewport,
+                        }),
+                    )
                 }
                 Err(err) => DaemonResponse::err(id, err.to_string()),
             }
@@ -658,6 +686,51 @@ pub async fn handle_request_async(
                 }
                 Err(err) => DaemonResponse::err(id, err.to_string()),
             }
+        }
+        DaemonCommand::SetViewport {
+            width,
+            height,
+            mobile,
+        } if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let (w, h, m) = (*width, *height, *mobile);
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser.set_viewport(w, h, m).await {
+                Ok(()) => DaemonResponse::ok(
+                    id,
+                    json!({
+                        "viewport": { "width": w, "height": h, "mobile": m },
+                    }),
+                ),
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::Status if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let viewport = match state.browser.as_ref() {
+                Some(b) => b
+                    .viewport()
+                    .await
+                    .ok()
+                    .map(|(w, h)| json!({ "width": w, "height": h })),
+                None => None,
+            };
+            DaemonResponse::ok(
+                id,
+                json!({
+                    "running": true,
+                    "url": state.current_url,
+                    "active_trace": state.active_trace,
+                    "request_count": state.request_count,
+                    "action_count": state.actions.len(),
+                    "shutdown_requested": state.shutdown_requested,
+                    "viewport": viewport,
+                }),
+            )
         }
         DaemonCommand::Shutdown => {
             state.request_count = state.request_count.saturating_add(1);

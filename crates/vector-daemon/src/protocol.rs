@@ -130,6 +130,16 @@ pub enum DaemonCommand {
         #[serde(default = "default_wait_timeout_ms")]
         timeout_ms: u64,
     },
+    /// Override the active viewport size (e.g. desktop vs mobile testing).
+    SetViewport {
+        /// Viewport width in CSS pixels.
+        width: u32,
+        /// Viewport height in CSS pixels.
+        height: u32,
+        /// Whether to emulate a mobile viewport.
+        #[serde(default)]
+        mobile: bool,
+    },
     /// Query current daemon and session status.
     Status,
     /// Gracefully shut down the daemon.
@@ -231,6 +241,11 @@ mod tests {
                 text: Some("Ready".to_string()),
                 selector: None,
                 timeout_ms: 3_000,
+            },
+            DaemonCommand::SetViewport {
+                width: 390,
+                height: 844,
+                mobile: true,
             },
             DaemonCommand::Status,
             DaemonCommand::Shutdown,
