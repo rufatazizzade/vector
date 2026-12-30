@@ -504,21 +504,103 @@ async fn send_with_autostart(
     }
 }
 
+/// Optional auto-snapshot mode returned after action tools (`click`, `fill`, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotMode {
+    /// Do not capture a follow-up snapshot (default).
+    None,
+    /// Return a compact line diff against the last snapshot (or full snapshot if URL changed).
+    Diff,
+    /// Return the full snapshot text after the action completes.
+    Full,
+}
+
+fn parse_snapshot_mode(params: &Value) -> SnapshotMode {
+    match params
+        .get("arguments")
+        .and_then(|a| a.get("snapshot"))
+        .and_then(Value::as_str)
+    {
+        Some("diff") => SnapshotMode::Diff,
+        Some("full") => SnapshotMode::Full,
+        _ => SnapshotMode::None,
+    }
+}
+
+fn is_action_command(cmd: &DaemonCommand) -> bool {
+    matches!(
+        cmd,
+        DaemonCommand::Click { .. }
+            | DaemonCommand::Fill { .. }
+            | DaemonCommand::Hover { .. }
+            | DaemonCommand::Select { .. }
+            | DaemonCommand::PressKey { .. }
+            | DaemonCommand::Back
+            | DaemonCommand::Reload
+            | DaemonCommand::Wait { .. }
+    )
+}
+
+/// Produce a compact diff between two rendered snapshots.
+///
+/// If the `URL:` header changed, returns `next` in full so callers always get
+/// complete context after navigation.
+pub fn compute_snapshot_diff(prev: &str, next: &str) -> String {
+    let prev_url = prev.lines().find(|l| l.starts_with("URL:"));
+    let next_url = next.lines().find(|l| l.starts_with("URL:"));
+    if prev_url != next_url {
+        return next.to_string();
+    }
+
+    let prev_set: std::collections::HashSet<&str> = prev.lines().collect();
+    let next_set: std::collections::HashSet<&str> = next.lines().collect();
+    let mut lines = Vec::new();
+    for line in prev.lines() {
+        if !next_set.contains(line) {
+            lines.push(format!("- {line}"));
+        }
+    }
+    for line in next.lines() {
+        if !prev_set.contains(line) {
+            lines.push(format!("+ {line}"));
+        }
+    }
+    if lines.is_empty() {
+        "(no changes)".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
 /// Handle any MCP JSON-RPC 2.0 request, dispatching `tools/call` to the daemon client.
 #[allow(dead_code)]
 pub async fn handle_mcp_request(
     req: &JsonRpcRequest,
     client: &DaemonClient,
 ) -> Option<JsonRpcResponse> {
-    handle_mcp_request_with_socket(req, client, None).await
+    let mut last_snapshot = None;
+    handle_mcp_request_with_state(req, client, None, &mut last_snapshot).await
 }
 
 /// Handle any MCP JSON-RPC 2.0 request, lazily auto-starting the daemon on `socket_path`
 /// when `tools/call` fails because the daemon is unreachable.
+#[allow(dead_code)]
 pub async fn handle_mcp_request_with_socket(
     req: &JsonRpcRequest,
     client: &DaemonClient,
     socket_path: Option<&Path>,
+) -> Option<JsonRpcResponse> {
+    let mut last_snapshot = None;
+    handle_mcp_request_with_state(req, client, socket_path, &mut last_snapshot).await
+}
+
+/// Handle any MCP JSON-RPC 2.0 request with optional daemon auto-start and
+/// cached previous snapshot state for `snapshot: "diff" | "full"` on actions.
+pub async fn handle_mcp_request_with_state(
+    req: &JsonRpcRequest,
+    client: &DaemonClient,
+    socket_path: Option<&Path>,
+    last_snapshot: &mut Option<String>,
 ) -> Option<JsonRpcResponse> {
     req.id.as_ref()?;
 
@@ -538,8 +620,51 @@ pub async fn handle_mcp_request_with_socket(
         }
     };
 
+    let want_snapshot = parse_snapshot_mode(&req.params);
+    let capture_after = is_action_command(&command) && want_snapshot != SnapshotMode::None;
+    let is_direct_snapshot = matches!(command, DaemonCommand::Snapshot);
+
     let response = match send_with_autostart(client, socket_path, command).await {
-        Ok(daemon_resp) => JsonRpcResponse::ok(req.id.clone(), format_tool_result(&daemon_resp)),
+        Ok(mut daemon_resp) => {
+            if daemon_resp.ok && is_direct_snapshot {
+                if let Some(text) = daemon_resp
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.get("snapshot"))
+                    .and_then(Value::as_str)
+                {
+                    *last_snapshot = Some(text.to_string());
+                }
+            } else if daemon_resp.ok && capture_after {
+                if let Ok(snap_resp) =
+                    send_with_autostart(client, socket_path, DaemonCommand::Snapshot).await
+                {
+                    if let Some(next_text) = snap_resp
+                        .result
+                        .as_ref()
+                        .and_then(|r| r.get("snapshot"))
+                        .and_then(Value::as_str)
+                    {
+                        let rendered = match (want_snapshot, last_snapshot.as_deref()) {
+                            (SnapshotMode::Diff, Some(prev)) => {
+                                compute_snapshot_diff(prev, next_text)
+                            }
+                            _ => next_text.to_string(),
+                        };
+                        *last_snapshot = Some(next_text.to_string());
+                        if let Some(Value::Object(map)) = daemon_resp.result.as_mut() {
+                            let key = if want_snapshot == SnapshotMode::Diff {
+                                "snapshot_diff"
+                            } else {
+                                "snapshot"
+                            };
+                            map.insert(key.to_string(), Value::String(rendered));
+                        }
+                    }
+                }
+            }
+            JsonRpcResponse::ok(req.id.clone(), format_tool_result(&daemon_resp))
+        }
         Err(err_msg) => JsonRpcResponse::ok(
             req.id.clone(),
             json!({
@@ -556,6 +681,7 @@ pub async fn handle_mcp_request_with_socket(
 pub async fn run_mcp_stdio(socket_path: impl Into<PathBuf>) -> anyhow::Result<()> {
     let socket_path = socket_path.into();
     let client = DaemonClient::new(&socket_path);
+    let mut last_snapshot: Option<String> = None;
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
@@ -573,7 +699,10 @@ pub async fn run_mcp_stdio(socket_path: impl Into<PathBuf>) -> anyhow::Result<()
         }
 
         let maybe_response = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
-            Ok(req) => handle_mcp_request_with_socket(&req, &client, Some(&socket_path)).await,
+            Ok(req) => {
+                handle_mcp_request_with_state(&req, &client, Some(&socket_path), &mut last_snapshot)
+                    .await
+            }
             Err(err) => Some(JsonRpcResponse::err(
                 None,
                 -32700,
@@ -848,5 +977,36 @@ mod tests {
         ));
         assert!(!is_daemon_unreachable("navigation timed out after 30s"));
         assert!(!is_daemon_unreachable("invalid ref: @e99"));
+    }
+
+    #[test]
+    fn parses_snapshot_mode_and_computes_compact_diff() {
+        assert_eq!(
+            parse_snapshot_mode(&json!({ "name": "vector_click", "arguments": { "ref": "@e1" } })),
+            SnapshotMode::None
+        );
+        assert_eq!(
+            parse_snapshot_mode(
+                &json!({ "name": "vector_click", "arguments": { "ref": "@e1", "snapshot": "diff" } })
+            ),
+            SnapshotMode::Diff
+        );
+        assert_eq!(
+            parse_snapshot_mode(
+                &json!({ "name": "vector_click", "arguments": { "ref": "@e1", "snapshot": "full" } })
+            ),
+            SnapshotMode::Full
+        );
+
+        let prev =
+            "URL: http://localhost/\nTitle: Home\n[e1] button \"Load\"\n[e2] text \"Waiting\"";
+        let next = "URL: http://localhost/\nTitle: Home\n[e1] button \"Load\"\n[e2] text \"Ready\"";
+        let diff = compute_snapshot_diff(prev, next);
+        assert_eq!(diff, "- [e2] text \"Waiting\"\n+ [e2] text \"Ready\"");
+
+        assert_eq!(compute_snapshot_diff(prev, prev), "(no changes)");
+
+        let nav = "URL: http://localhost/page2\nTitle: Page 2\n[e1] heading \"Page 2\"";
+        assert_eq!(compute_snapshot_diff(prev, nav), nav);
     }
 }
