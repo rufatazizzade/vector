@@ -165,6 +165,15 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "vector_telemetry",
+            "description": "Drain captured network HTTP status codes, failed requests, console logs, and uncaught page exceptions since the last call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        },
+        {
             "name": "vector_reload",
             "description": "Reload the active page and wait for it to settle.",
             "inputSchema": {
@@ -245,6 +254,7 @@ pub fn tool_call_to_command(params: &Value) -> Result<DaemonCommand, JsonRpcErro
             let out = require_string(args, "out")?;
             Ok(DaemonCommand::Compile { trace, out })
         }
+        "vector_telemetry" => Ok(DaemonCommand::Telemetry),
         "vector_reload" => Ok(DaemonCommand::Reload),
         "vector_wait" => {
             let text = args.get("text").and_then(Value::as_str).map(str::to_string);
@@ -536,6 +546,7 @@ mod tests {
                 "vector_click",
                 "vector_fill",
                 "vector_compile",
+                "vector_telemetry",
                 "vector_reload",
                 "vector_wait",
             ]
@@ -626,6 +637,9 @@ mod tests {
                 out: "s.json".to_string()
             }
         );
+
+        let telemetry = tool_call_to_command(&json!({ "name": "vector_telemetry" }))?;
+        assert_eq!(telemetry, DaemonCommand::Telemetry);
 
         let reload = tool_call_to_command(&json!({ "name": "vector_reload" }))?;
         assert_eq!(reload, DaemonCommand::Reload);

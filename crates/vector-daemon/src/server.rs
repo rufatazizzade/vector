@@ -182,6 +182,22 @@ pub fn handle_request(state: &mut DaemonState, request: DaemonRequest) -> Daemon
                 }),
             )
         }
+        DaemonCommand::Telemetry => DaemonResponse::ok(
+            id,
+            json!({
+                "console": [],
+                "exceptions": [],
+                "network": [],
+                "next_seq": 0,
+                "summary": {
+                    "network_count": 0,
+                    "failed_request_count": 0,
+                    "http_error_count": 0,
+                    "console_error_count": 0,
+                    "exception_count": 0,
+                }
+            }),
+        ),
         DaemonCommand::Reload => {
             state.actions.push("reload".to_string());
             DaemonResponse::ok(
@@ -415,6 +431,42 @@ pub async fn handle_request_async(
                 ),
                 Err(err) => DaemonResponse::err(id, err.to_string()),
             }
+        }
+        DaemonCommand::Telemetry if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            let snap = browser.drain_telemetry().await;
+            let failed_request_count = snap.network.iter().filter(|n| n.failed).count();
+            let http_error_count = snap
+                .network
+                .iter()
+                .filter(|n| n.status.is_some_and(|s| s >= 400))
+                .count();
+            let console_error_count = snap
+                .console
+                .iter()
+                .filter(|c| matches!(c.level, vector_browser::ConsoleLevel::Error))
+                .count();
+            let exception_count = snap.exceptions.len();
+            DaemonResponse::ok(
+                id,
+                json!({
+                    "console": snap.console,
+                    "exceptions": snap.exceptions,
+                    "network": snap.network,
+                    "next_seq": snap.next_seq,
+                    "summary": {
+                        "network_count": snap.network.len(),
+                        "failed_request_count": failed_request_count,
+                        "http_error_count": http_error_count,
+                        "console_error_count": console_error_count,
+                        "exception_count": exception_count,
+                    }
+                }),
+            )
         }
         DaemonCommand::Reload if has_live => {
             state.request_count = state.request_count.saturating_add(1);
