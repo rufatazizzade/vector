@@ -17,7 +17,7 @@ use vector_browser::{
     PageException, TelemetryBuffer, TelemetrySnapshot,
 };
 use vector_cdp::domains::{
-    accessibility, dom, dom_snapshot, input, network, page, runtime, target,
+    accessibility, dom, dom_snapshot, emulation, input, network, page, runtime, target,
 };
 use vector_cdp::{BackendNodeId, CdpClient, CdpError, SessionId, TargetId};
 use vector_dom::{
@@ -1023,6 +1023,50 @@ impl LiveBrowser {
         let _ = self.eval_string("window.history.back(); 'ok'").await?;
         tokio::time::sleep(Duration::from_millis(150)).await;
         self.current_url().await
+    }
+
+    /// Returns the active viewport dimensions `(width, height)` in CSS pixels.
+    pub async fn viewport(&self) -> Result<(u32, u32), RuntimeError> {
+        let raw = self
+            .eval_string("`${window.innerWidth}x${window.innerHeight}`")
+            .await?;
+        let (w_str, h_str) = raw
+            .split_once('x')
+            .ok_or_else(|| RuntimeError::JavaScript(format!("unexpected viewport value: {raw}")))?;
+        let width = w_str
+            .parse::<u32>()
+            .map_err(|_| RuntimeError::JavaScript(format!("invalid viewport width: {w_str}")))?;
+        let height = h_str
+            .parse::<u32>()
+            .map_err(|_| RuntimeError::JavaScript(format!("invalid viewport height: {h_str}")))?;
+        Ok((width, height))
+    }
+
+    /// Overrides the viewport dimensions via `Emulation.setDeviceMetricsOverride`.
+    pub async fn set_viewport(
+        &mut self,
+        width: u32,
+        height: u32,
+        mobile: bool,
+    ) -> Result<(), RuntimeError> {
+        if width == 0 || height == 0 {
+            return Err(RuntimeError::JavaScript(
+                "viewport width and height must be positive".to_string(),
+            ));
+        }
+        let params = emulation::SetDeviceMetricsOverrideParams {
+            width: i64::from(width),
+            height: i64::from(height),
+            device_scale_factor: 1.0,
+            mobile,
+            screen_width: Some(i64::from(width)),
+            screen_height: Some(i64::from(height)),
+            position_x: None,
+            position_y: None,
+        };
+        emulation::set_device_metrics_override(&self.client, &params, Some(&self.session_id))
+            .await?;
+        Ok(())
     }
 
     /// Captures the current page as a base64-encoded PNG via `Page.captureScreenshot`.

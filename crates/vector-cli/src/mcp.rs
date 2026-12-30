@@ -266,6 +266,28 @@ pub fn tool_definitions() -> Value {
                 },
                 "required": []
             }
+        },
+        {
+            "name": "vector_viewport",
+            "description": "Set the active browser viewport size (e.g. desktop 1280x720 or mobile 390x844).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "width": {
+                        "type": "integer",
+                        "description": "Viewport width in CSS pixels."
+                    },
+                    "height": {
+                        "type": "integer",
+                        "description": "Viewport height in CSS pixels."
+                    },
+                    "mobile": {
+                        "type": "boolean",
+                        "description": "Whether to emulate a mobile viewport (default false)."
+                    }
+                },
+                "required": ["width", "height"]
+            }
         }
     ])
 }
@@ -348,6 +370,32 @@ pub fn tool_call_to_command(params: &Value) -> Result<DaemonCommand, JsonRpcErro
                 text,
                 selector,
                 timeout_ms,
+            })
+        }
+        "vector_viewport" => {
+            let width = args
+                .get("width")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| JsonRpcError {
+                    code: -32602,
+                    message: "missing required positive integer argument: width".to_string(),
+                    data: None,
+                })?;
+            let height = args
+                .get("height")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| JsonRpcError {
+                    code: -32602,
+                    message: "missing required positive integer argument: height".to_string(),
+                    data: None,
+                })?;
+            let mobile = args.get("mobile").and_then(Value::as_bool).unwrap_or(false);
+            Ok(DaemonCommand::SetViewport {
+                width,
+                height,
+                mobile,
             })
         }
         other => Err(JsonRpcError {
@@ -654,6 +702,7 @@ mod tests {
                 "vector_telemetry",
                 "vector_reload",
                 "vector_wait",
+                "vector_viewport",
             ]
         );
 
@@ -799,6 +848,19 @@ mod tests {
                 text: Some("Loaded".to_string()),
                 selector: None,
                 timeout_ms: 2500,
+            }
+        );
+
+        let viewport = tool_call_to_command(&json!({
+            "name": "vector_viewport",
+            "arguments": { "width": 390, "height": 844, "mobile": true }
+        }))?;
+        assert_eq!(
+            viewport,
+            DaemonCommand::SetViewport {
+                width: 390,
+                height: 844,
+                mobile: true,
             }
         );
         Ok(())
