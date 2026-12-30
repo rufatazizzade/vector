@@ -475,6 +475,12 @@ impl LiveBrowser {
                 let mut disabled = false;
                 let mut focused = false;
                 let mut checked = None;
+                let mut selected = None;
+                let mut expanded = None;
+                let mut required = false;
+                let mut readonly = false;
+                let mut invalid = false;
+                let mut level = None;
                 if let Some(props) = node.properties {
                     for prop in props {
                         let b = prop
@@ -482,16 +488,36 @@ impl LiveBrowser {
                             .value
                             .as_ref()
                             .and_then(serde_json::Value::as_bool);
+                        let tri = prop.value.value.as_ref().and_then(|v| match v {
+                            serde_json::Value::Bool(flag) => Some(*flag),
+                            serde_json::Value::String(s) if s == "true" => Some(true),
+                            serde_json::Value::String(s) if s == "false" => Some(false),
+                            _ => None,
+                        });
                         match prop.name.as_str() {
                             "disabled" => disabled = b.unwrap_or(false),
                             "focused" => focused = b.unwrap_or(false),
-                            "checked" => {
-                                checked = prop.value.value.as_ref().and_then(|v| match v {
-                                    serde_json::Value::Bool(flag) => Some(*flag),
-                                    serde_json::Value::String(s) if s == "true" => Some(true),
-                                    serde_json::Value::String(s) if s == "false" => Some(false),
-                                    _ => None,
+                            "checked" => checked = tri,
+                            "selected" => selected = tri,
+                            "expanded" => expanded = tri,
+                            "required" => required = b.unwrap_or(false),
+                            "readonly" => readonly = b.unwrap_or(false),
+                            "invalid" => {
+                                invalid = prop.value.value.as_ref().is_some_and(|v| match v {
+                                    serde_json::Value::Bool(flag) => *flag,
+                                    serde_json::Value::String(s) => {
+                                        !s.is_empty() && !s.eq_ignore_ascii_case("false")
+                                    }
+                                    _ => false,
                                 });
+                            }
+                            "level" => {
+                                level = prop
+                                    .value
+                                    .value
+                                    .as_ref()
+                                    .and_then(serde_json::Value::as_u64)
+                                    .and_then(|n| u8::try_from(n).ok());
                             }
                             _ => {}
                         }
@@ -509,7 +535,12 @@ impl LiveBrowser {
                         enabled: !disabled,
                         focused,
                         checked,
-                        ..NodeState::default()
+                        selected,
+                        expanded,
+                        required,
+                        readonly,
+                        invalid,
+                        level,
                     },
                     ignored: false,
                     visible: true,
