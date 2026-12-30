@@ -55,10 +55,12 @@ fn is_structural_indent_role(role: &str) -> bool {
     )
 }
 
-/// Compute compact visual indentation depth for each AX node in `O(N)` time
-/// without cloning `node_id` strings, skipping ignored nodes and empty
-/// `generic`/`none`/`document` wrapper ancestors.
-fn compute_ax_depths(nodes: &[accessibility::AxNode]) -> Vec<usize> {
+/// Order AX nodes into depth-first pre-order by `child_ids` (falling back to
+/// `parent_id` order) and compute compact visual indentation depth for each
+/// node in `O(N)` time without cloning `node_id` strings.
+///
+/// Returns `(original_node_index, depth)` pairs.
+fn order_ax_nodes_dfs(nodes: &[accessibility::AxNode]) -> Vec<(usize, usize)> {
     let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
     let mut counts: Vec<bool> = Vec::with_capacity(nodes.len());
     for (idx, n) in nodes.iter().enumerate() {
@@ -72,52 +74,73 @@ fn compute_ax_depths(nodes: &[accessibility::AxNode]) -> Vec<usize> {
         counts.push(!n.ignored && is_structural_indent_role(role));
     }
 
-    let mut depths: Vec<usize> = vec![usize::MAX; nodes.len()];
-    let mut stack: Vec<usize> = Vec::with_capacity(32);
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut has_parent: Vec<bool> = vec![false; nodes.len()];
 
-    for start in 0..nodes.len() {
-        if depths[start] != usize::MAX {
-            continue;
-        }
-        stack.clear();
-        let mut cur = start;
-        let mut base_depth: usize = 0;
-
-        loop {
-            if stack.len() >= 128 {
-                break;
-            }
-            let Some(parent_idx) = nodes[cur]
-                .parent_id
-                .as_deref()
-                .and_then(|pid| id_to_idx.get(pid).copied())
-            else {
-                break;
-            };
-            if parent_idx == cur || stack.contains(&parent_idx) {
-                break;
-            }
-            if depths[parent_idx] != usize::MAX {
-                base_depth = depths[parent_idx]
-                    .saturating_add(usize::from(counts[parent_idx]))
-                    .min(MAX_SNAPSHOT_DEPTH);
-                break;
-            }
-            stack.push(parent_idx);
-            cur = parent_idx;
-        }
-
-        let mut d = base_depth;
-        for &ancestor_idx in stack.iter().rev() {
-            depths[ancestor_idx] = d;
-            if counts[ancestor_idx] && d < MAX_SNAPSHOT_DEPTH {
-                d += 1;
+    // First honor explicit `child_ids` ordering from CDP when present.
+    for (idx, n) in nodes.iter().enumerate() {
+        if let Some(cids) = &n.child_ids {
+            for cid in cids {
+                if let Some(&child_idx) = id_to_idx.get(cid.as_str()) {
+                    if child_idx != idx {
+                        children[idx].push(child_idx);
+                        has_parent[child_idx] = true;
+                    }
+                }
             }
         }
-        depths[start] = d;
     }
 
-    depths
+    // Fall back to `parent_id` for any nodes not already attached via `child_ids`.
+    for (idx, n) in nodes.iter().enumerate() {
+        if has_parent[idx] {
+            continue;
+        }
+        if let Some(pid) = n.parent_id.as_deref() {
+            if let Some(&parent_idx) = id_to_idx.get(pid) {
+                if parent_idx != idx {
+                    children[parent_idx].push(idx);
+                    has_parent[idx] = true;
+                }
+            }
+        }
+    }
+
+    let mut visited: Vec<bool> = vec![false; nodes.len()];
+    let mut ordered: Vec<(usize, usize)> = Vec::with_capacity(nodes.len());
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(64);
+
+    // Seed with root nodes (reverse order so stack pops roots in original order).
+    for idx in (0..nodes.len()).rev() {
+        if !has_parent[idx] {
+            stack.push((idx, 0));
+        }
+    }
+
+    while let Some((idx, depth)) = stack.pop() {
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        ordered.push((idx, depth));
+        let next_depth = depth
+            .saturating_add(usize::from(counts[idx]))
+            .min(MAX_SNAPSHOT_DEPTH);
+        for &child_idx in children[idx].iter().rev() {
+            if !visited[child_idx] {
+                stack.push((child_idx, next_depth));
+            }
+        }
+    }
+
+    // Guard against disconnected cycles so no node is ever dropped.
+    for (idx, &seen) in visited.iter().enumerate() {
+        if !seen {
+            ordered.push((idx, 0));
+        }
+    }
+
+    ordered
 }
 
 /// Errors produced by [`LiveBrowser`].
@@ -690,18 +713,18 @@ impl LiveBrowser {
         let frame_id = self.target_id.as_str().to_string();
         let session_str = self.session_id.as_str().to_string();
 
-        let ax_depths = compute_ax_depths(&ax.nodes);
+        let ordered_ax = order_ax_nodes_dfs(&ax.nodes);
+        let mut ax_slots: Vec<Option<accessibility::AxNode>> =
+            ax.nodes.into_iter().map(Some).collect();
         let mut interactive_ids: HashSet<i64> = HashSet::new();
-        let mut raw_nodes: Vec<RawNodeInput> = ax
-            .nodes
+        let mut raw_nodes: Vec<RawNodeInput> = ordered_ax
             .into_iter()
-            .enumerate()
-            .filter_map(|(idx, node)| {
+            .filter_map(|(idx, depth)| {
+                let node = ax_slots.get_mut(idx)?.take()?;
                 // Skip ignored AX nodes before allocating any strings.
                 if node.ignored {
                     return None;
                 }
-                let depth = ax_depths.get(idx).copied().unwrap_or(0);
                 let backend_node_id = node.backend_dom_node_id?.as_i64();
                 let role_str = node
                     .role
@@ -1373,7 +1396,38 @@ mod tests {
     }
 
     #[test]
-    fn compute_ax_depths_skips_document_generic_and_ignored_ancestors() {
+    fn order_ax_nodes_dfs_skips_non_structural_ancestors_and_fixes_out_of_order_children() {
+        let mut root = make_ax_node("root", None, "RootWebArea", false);
+        root.child_ids = Some(vec!["main".to_string()]);
+        let mut main = make_ax_node("main", Some("root"), "main", false);
+        main.child_ids = Some(vec!["stat".to_string(), "search_form".to_string()]);
+        let mut stat = make_ax_node("stat", Some("main"), "region", false);
+        stat.child_ids = Some(vec!["counter".to_string()]);
+        let search_form = make_ax_node("search_form", Some("main"), "form", false);
+        // Intentionally serialized AFTER `search_form` even though its parent is `stat`.
+        let counter = make_ax_node("counter", Some("stat"), "StaticText", false);
+
+        let nodes = vec![root, main, stat, search_form, counter];
+        let ordered = order_ax_nodes_dfs(&nodes);
+        let ids: Vec<(&str, usize)> = ordered
+            .iter()
+            .map(|&(idx, depth)| (nodes[idx].node_id.as_str(), depth))
+            .collect();
+
+        assert_eq!(
+            ids,
+            vec![
+                ("root", 0),
+                ("main", 0),
+                ("stat", 1),
+                ("counter", 2),
+                ("search_form", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn order_ax_nodes_dfs_skips_document_generic_and_ignored_ancestors() {
         let nodes = vec![
             make_ax_node("root", None, "RootWebArea", false),
             make_ax_node("main", Some("root"), "main", false),
@@ -1383,7 +1437,8 @@ mod tests {
             make_ax_node("link", Some("card"), "link", false),
         ];
 
-        let depths = compute_ax_depths(&nodes);
+        let ordered = order_ax_nodes_dfs(&nodes);
+        let depths: Vec<usize> = ordered.into_iter().map(|(_, d)| d).collect();
         assert_eq!(depths, vec![0, 0, 1, 1, 1, 2]);
     }
 
