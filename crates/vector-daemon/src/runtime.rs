@@ -55,43 +55,68 @@ fn is_structural_indent_role(role: &str) -> bool {
     )
 }
 
-/// Compute compact visual indentation depth for each AX node, skipping
-/// ignored nodes and empty `generic`/`none`/`document` wrapper ancestors.
-fn compute_ax_depths(nodes: &[accessibility::AxNode]) -> HashMap<String, usize> {
-    let meta: HashMap<&str, (Option<&str>, bool)> = nodes
-        .iter()
-        .map(|n| {
-            let role = n
-                .role
-                .as_ref()
-                .and_then(|v| v.value.as_ref())
-                .and_then(|v| v.as_str())
-                .unwrap_or("generic");
-            let counts = !n.ignored && is_structural_indent_role(role);
-            (n.node_id.as_str(), (n.parent_id.as_deref(), counts))
-        })
-        .collect();
+/// Compute compact visual indentation depth for each AX node in `O(N)` time
+/// without cloning `node_id` strings, skipping ignored nodes and empty
+/// `generic`/`none`/`document` wrapper ancestors.
+fn compute_ax_depths(nodes: &[accessibility::AxNode]) -> Vec<usize> {
+    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
+    let mut counts: Vec<bool> = Vec::with_capacity(nodes.len());
+    for (idx, n) in nodes.iter().enumerate() {
+        id_to_idx.insert(n.node_id.as_str(), idx);
+        let role = n
+            .role
+            .as_ref()
+            .and_then(|v| v.value.as_ref())
+            .and_then(|v| v.as_str())
+            .unwrap_or("generic");
+        counts.push(!n.ignored && is_structural_indent_role(role));
+    }
 
-    let mut depths = HashMap::with_capacity(nodes.len());
-    for node in nodes {
-        let mut depth: usize = 0;
-        let mut cur = node.parent_id.as_deref();
-        let mut hops = 0usize;
-        while let Some(parent_id) = cur {
-            if hops >= 128 || depth >= MAX_SNAPSHOT_DEPTH {
+    let mut depths: Vec<usize> = vec![usize::MAX; nodes.len()];
+    let mut stack: Vec<usize> = Vec::with_capacity(32);
+
+    for start in 0..nodes.len() {
+        if depths[start] != usize::MAX {
+            continue;
+        }
+        stack.clear();
+        let mut cur = start;
+        let mut base_depth: usize = 0;
+
+        loop {
+            if stack.len() >= 128 {
                 break;
             }
-            hops += 1;
-            let Some(&(next_parent, counts)) = meta.get(parent_id) else {
+            let Some(parent_idx) = nodes[cur]
+                .parent_id
+                .as_deref()
+                .and_then(|pid| id_to_idx.get(pid).copied())
+            else {
                 break;
             };
-            if counts {
-                depth += 1;
+            if parent_idx == cur || stack.contains(&parent_idx) {
+                break;
             }
-            cur = next_parent;
+            if depths[parent_idx] != usize::MAX {
+                base_depth = depths[parent_idx]
+                    .saturating_add(usize::from(counts[parent_idx]))
+                    .min(MAX_SNAPSHOT_DEPTH);
+                break;
+            }
+            stack.push(parent_idx);
+            cur = parent_idx;
         }
-        depths.insert(node.node_id.clone(), depth);
+
+        let mut d = base_depth;
+        for &ancestor_idx in stack.iter().rev() {
+            depths[ancestor_idx] = d;
+            if counts[ancestor_idx] && d < MAX_SNAPSHOT_DEPTH {
+                d += 1;
+            }
+        }
+        depths[start] = d;
     }
+
     depths
 }
 
@@ -638,9 +663,19 @@ impl LiveBrowser {
     /// Captures a semantic snapshot by running `Accessibility.getFullAXTree` and
     /// `DOMSnapshot.captureSnapshot` concurrently in a single batched CDP round-trip.
     pub async fn snapshot(&mut self) -> Result<SemanticSnapshot, RuntimeError> {
+        Ok(self.snapshot_into_state().await?.clone())
+    }
+
+    /// Captures and stores the latest [`SemanticSnapshot`] in place without cloning it.
+    async fn snapshot_into_state(&mut self) -> Result<&SemanticSnapshot, RuntimeError> {
+        // Release the previous snapshot's heap allocations before parsing the next one.
+        self.last_snapshot = None;
+
         let ds_params = dom_snapshot::CaptureSnapshotParams {
             computed_styles: Vec::new(),
-            include_dom_rects: Some(true),
+            // `layout.bounds` is still emitted when `include_dom_rects` is false; skipping
+            // the extra offset/scroll/client rects cuts payload size dramatically on huge pages.
+            include_dom_rects: Some(false),
             include_paint_order: Some(false),
             include_blended_background_colors: Some(false),
             include_text_color_opacities: Some(false),
@@ -660,12 +695,13 @@ impl LiveBrowser {
         let mut raw_nodes: Vec<RawNodeInput> = ax
             .nodes
             .into_iter()
-            .filter_map(|node| {
+            .enumerate()
+            .filter_map(|(idx, node)| {
                 // Skip ignored AX nodes before allocating any strings.
                 if node.ignored {
                     return None;
                 }
-                let depth = ax_depths.get(&node.node_id).copied().unwrap_or(0);
+                let depth = ax_depths.get(idx).copied().unwrap_or(0);
                 let backend_node_id = node.backend_dom_node_id?.as_i64();
                 let role_str = node
                     .role
@@ -772,40 +808,45 @@ impl LiveBrowser {
             })
             .collect();
 
-        let (url, title, meta_map) = build_dom_meta_map(&ds, &interactive_ids);
+        let (url, title, mut meta_map) = build_dom_meta_map(&ds, &interactive_ids);
+        // Drop the raw DOMSnapshot tree immediately before building the semantic snapshot.
+        drop(ds);
 
-        // Enrich interactive nodes from the filtered in-memory DOMSnapshot map.
+        // Enrich interactive nodes by moving strings out of the filtered DOMSnapshot map.
         for node in &mut raw_nodes {
             if !interactive_ids.contains(&node.backend_node_id) {
                 continue;
             }
-            if let Some(meta) = meta_map.get(&node.backend_node_id) {
-                node.tag_name.clone_from(&meta.tag);
-                node.placeholder.clone_from(&meta.placeholder);
-                node.label.clone_from(&meta.label);
-                node.test_id.clone_from(&meta.test_id);
-                node.href.clone_from(&meta.href);
-                node.input_type.clone_from(&meta.input_type);
+            if let Some(meta) = meta_map.remove(&node.backend_node_id) {
+                node.tag_name = meta.tag;
+                node.placeholder = meta.placeholder;
+                node.label = meta.label;
+                node.test_id = meta.test_id;
+                node.href = meta.href;
+                node.input_type = meta.input_type;
                 if let Some(bbox) = meta.bbox {
                     node.visible = !bbox.is_zero_size();
                     node.bbox = Some(bbox);
                 }
             }
         }
+        drop(meta_map);
 
         let mut builder = SnapshotBuilder::new(url, title, &frame_id)
             .with_generation(self.generation)
             .with_config(SnapshotBuilderConfig::default());
         builder.extend_nodes(raw_nodes);
         let snap = builder.build();
-        self.last_snapshot = Some(snap.clone());
-        Ok(snap)
+        self.last_snapshot = Some(snap);
+        self.last_snapshot
+            .as_ref()
+            .ok_or_else(|| RuntimeError::JavaScript("snapshot unexpectedly missing".to_string()))
     }
 
     /// Captures and formats a compact LLM-friendly semantic snapshot string.
     pub async fn snapshot_text(&mut self) -> Result<String, RuntimeError> {
-        let snap = self.snapshot().await?;
-        Ok(format_snapshot(&snap))
+        let snap = self.snapshot_into_state().await?;
+        Ok(format_snapshot(snap))
     }
 
     /// Probes the live DOM/layout actionability of `ref_id` including `elementFromPoint`.
@@ -1343,10 +1384,7 @@ mod tests {
         ];
 
         let depths = compute_ax_depths(&nodes);
-        assert_eq!(depths.get("root"), Some(&0));
-        assert_eq!(depths.get("main"), Some(&0));
-        assert_eq!(depths.get("card"), Some(&1));
-        assert_eq!(depths.get("link"), Some(&2));
+        assert_eq!(depths, vec![0, 0, 1, 1, 1, 2]);
     }
 
     #[test]
