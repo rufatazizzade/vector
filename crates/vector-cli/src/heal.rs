@@ -1,7 +1,10 @@
 //! Self-healing command for broken Playwright locators (`vector heal`).
 
 use anyhow::{bail, Result};
-use vector_agent::{heal_locator, parse_playwright_failures, parse_playwright_json, BrokenLocator};
+use vector_agent::{
+    heal_locator, parse_playwright_failures, parse_playwright_json, BrokenLocator, HealEvidence,
+    DEFAULT_AMBIGUITY_MARGIN,
+};
 use vector_browser::LaunchConfig;
 use vector_daemon::{LiveBrowser, StorageState};
 use vector_dom::PlaywrightLocator;
@@ -91,6 +94,7 @@ pub async fn run_heal(opts: HealOptions) -> Result<()> {
 
     let mut results = Vec::new();
     for (broken, raw_expr) in targets {
+        let evidence = HealEvidence::from_snapshot(&broken, &snapshot, 3, DEFAULT_AMBIGUITY_MARGIN);
         match heal_locator(&broken, &snapshot, opts.min_score) {
             Ok(patch) => {
                 println!("{}", patch.unified_diff);
@@ -120,6 +124,9 @@ pub async fn run_heal(opts: HealOptions) -> Result<()> {
                     "score": patch.proposal.score,
                     "reason": patch.proposal.reason,
                     "applied": applied,
+                    "ambiguous": evidence.ambiguous,
+                    "evidence_margin": evidence.margin,
+                    "evidence_markdown": evidence.to_markdown(),
                 }));
             }
             Err(err) => {

@@ -461,10 +461,11 @@ pub async fn handle_request_async(
             if let Some(writer) = state.trace_writer.as_mut() {
                 let _ = writer.flush();
             }
-            let doc = match read_trace_jsonl(trace) {
+            let mut doc = match read_trace_jsonl(trace) {
                 Ok(d) => d,
                 Err(err) => return DaemonResponse::err(id, err.to_string()),
             };
+            let redacted_secrets = vector_trace::redact_trace_secrets(&mut doc);
             let spec = match compile_trace(&doc, &CompileOptions::default()) {
                 Ok(s) => s,
                 Err(err) => return DaemonResponse::err(id, err.to_string()),
@@ -474,7 +475,13 @@ pub async fn handle_request_async(
             }
             DaemonResponse::ok(
                 id,
-                json!({ "trace": trace, "out": out, "steps": doc.steps.len(), "status": "compiled" }),
+                json!({
+                    "trace": trace,
+                    "out": out,
+                    "steps": doc.steps.len(),
+                    "redacted_secrets": redacted_secrets,
+                    "status": "compiled"
+                }),
             )
         }
         DaemonCommand::Replay { trace } => {
