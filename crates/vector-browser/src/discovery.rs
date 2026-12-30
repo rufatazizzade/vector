@@ -57,6 +57,15 @@ pub const LINUX_CANDIDATES: &[&str] = &[
     "/usr/local/bin/google-chrome",
 ];
 
+/// Well-known Chrome/Chromium executable paths on Windows.
+pub const CHROME_WINDOWS_CANDIDATES: &[&str] = &[
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+];
+
 /// Executable names searched on `PATH` via `which`.
 pub const PATH_CANDIDATES: &[&str] = &[
     "google-chrome",
@@ -109,14 +118,18 @@ pub const WEBKIT_PATH_CANDIDATES: &[&str] = &["MiniBrowser", "webkit"];
 
 /// Locate a Chrome/Chromium binary using:
 /// 1. `VECTOR_CHROME_PATH` environment variable (fails immediately if set to a missing path)
-/// 2. Platform-specific standard installation paths (macOS / Linux)
-/// 3. `PATH` lookup via [`which::which`]
+/// 2. Platform-specific standard installation paths (macOS / Linux / Windows)
+/// 3. Per-user installation paths (`~/Applications`, `~/.local/bin`, Flatpak user exports, `%LOCALAPPDATA%`)
+/// 4. `PATH` lookup via [`which::which`]
 pub fn find_chrome() -> Result<PathBuf, BrowserError> {
     let env_override = std::env::var_os(CHROME_PATH_ENV).map(PathBuf::from);
     let platform_candidates = platform_candidates();
-    find_chrome_with(
+    let user_paths = user_candidates(BrowserKind::Chromium);
+    find_binary_with_user_paths(
+        CHROME_PATH_ENV,
         env_override.as_deref(),
         platform_candidates,
+        &user_paths,
         PATH_CANDIDATES,
     )
 }
@@ -124,13 +137,16 @@ pub fn find_chrome() -> Result<PathBuf, BrowserError> {
 /// Locate a Firefox binary using:
 /// 1. `VECTOR_FIREFOX_PATH` environment variable (fails immediately if set to a missing path)
 /// 2. Platform-specific standard installation paths (macOS / Linux / Windows)
-/// 3. `PATH` lookup via [`which::which`]
+/// 3. Per-user installation paths (`~/Applications`, `~/.local/bin`, Flatpak user exports, `%LOCALAPPDATA%`)
+/// 4. `PATH` lookup via [`which::which`]
 pub fn discover_firefox() -> Result<PathBuf, BrowserError> {
     let env_override = std::env::var_os(FIREFOX_PATH_ENV).map(PathBuf::from);
-    find_binary_with(
+    let user_paths = user_candidates(BrowserKind::Firefox);
+    find_binary_with_user_paths(
         FIREFOX_PATH_ENV,
         env_override.as_deref(),
         firefox_platform_candidates(),
+        &user_paths,
         FIREFOX_PATH_CANDIDATES,
     )
 }
@@ -138,13 +154,16 @@ pub fn discover_firefox() -> Result<PathBuf, BrowserError> {
 /// Locate a WebKit binary using:
 /// 1. `VECTOR_WEBKIT_PATH` environment variable (fails immediately if set to a missing path)
 /// 2. Platform-specific standard installation paths (macOS / Linux)
-/// 3. `PATH` lookup via [`which::which`]
+/// 3. Per-user installation paths (`~/Applications`, `~/.local/bin`)
+/// 4. `PATH` lookup via [`which::which`]
 pub fn discover_webkit() -> Result<PathBuf, BrowserError> {
     let env_override = std::env::var_os(WEBKIT_PATH_ENV).map(PathBuf::from);
-    find_binary_with(
+    let user_paths = user_candidates(BrowserKind::WebKit);
+    find_binary_with_user_paths(
         WEBKIT_PATH_ENV,
         env_override.as_deref(),
         webkit_platform_candidates(),
+        &user_paths,
         WEBKIT_PATH_CANDIDATES,
     )
 }
@@ -179,9 +198,109 @@ pub fn platform_candidates() -> &'static [&'static str] {
         MACOS_CANDIDATES
     } else if cfg!(target_os = "linux") {
         LINUX_CANDIDATES
+    } else if cfg!(target_os = "windows") {
+        CHROME_WINDOWS_CANDIDATES
     } else {
         &[]
     }
+}
+
+/// Returns per-user browser candidate paths for the current platform using
+/// `HOME` (macOS/Linux) and `LOCALAPPDATA` (Windows).
+pub fn user_candidates(kind: BrowserKind) -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    user_candidates_from_env(kind, home.as_deref(), local_app_data.as_deref())
+}
+
+fn user_candidates_from_env(
+    kind: BrowserKind,
+    home: Option<&Path>,
+    local_app_data: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+
+    if cfg!(target_os = "macos") {
+        if let Some(home) = home {
+            match kind {
+                BrowserKind::Chromium => {
+                    for rel in [
+                        "Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                        "Applications/Chromium.app/Contents/MacOS/Chromium",
+                        "Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+                        "Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+                        "Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                    ] {
+                        paths.push(home.join(rel));
+                    }
+                }
+                BrowserKind::Firefox => {
+                    for rel in [
+                        "Applications/Firefox.app/Contents/MacOS/firefox",
+                        "Applications/Firefox Developer Edition.app/Contents/MacOS/firefox",
+                        "Applications/Firefox Nightly.app/Contents/MacOS/firefox",
+                    ] {
+                        paths.push(home.join(rel));
+                    }
+                }
+                BrowserKind::WebKit => {
+                    paths.push(home.join(
+                        "Applications/Safari Technology Preview.app/Contents/MacOS/Safari Technology Preview",
+                    ));
+                }
+            }
+        }
+    } else if cfg!(target_os = "linux") {
+        if let Some(home) = home {
+            match kind {
+                BrowserKind::Chromium => {
+                    for rel in [
+                        ".local/bin/google-chrome",
+                        ".local/bin/chromium",
+                        ".local/bin/chromium-browser",
+                        ".local/share/flatpak/exports/bin/com.google.Chrome",
+                        ".local/share/flatpak/exports/bin/org.chromium.Chromium",
+                    ] {
+                        paths.push(home.join(rel));
+                    }
+                }
+                BrowserKind::Firefox => {
+                    for rel in [
+                        ".local/bin/firefox",
+                        ".local/share/flatpak/exports/bin/org.mozilla.firefox",
+                    ] {
+                        paths.push(home.join(rel));
+                    }
+                }
+                BrowserKind::WebKit => {
+                    for rel in [".local/bin/MiniBrowser", ".local/bin/webkit"] {
+                        paths.push(home.join(rel));
+                    }
+                }
+            }
+        }
+    } else if cfg!(target_os = "windows") {
+        if let Some(local) = local_app_data {
+            match kind {
+                BrowserKind::Chromium => {
+                    for rel in [
+                        r"Google\Chrome\Application\chrome.exe",
+                        r"Chromium\Application\chrome.exe",
+                        r"BraveSoftware\Brave-Browser\Application\brave.exe",
+                        r"Microsoft\Edge\Application\msedge.exe",
+                    ] {
+                        paths.push(local.join(rel));
+                    }
+                }
+                BrowserKind::Firefox => {
+                    paths.push(local.join(r"Mozilla Firefox\firefox.exe"));
+                }
+                BrowserKind::WebKit => {}
+            }
+        }
+    }
+
+    paths
 }
 
 /// Returns the default Firefox candidate paths for the current platform.
@@ -223,6 +342,16 @@ fn find_binary_with(
     known_paths: &[&str],
     path_names: &[&str],
 ) -> Result<PathBuf, BrowserError> {
+    find_binary_with_user_paths(env_var, env_override, known_paths, &[], path_names)
+}
+
+fn find_binary_with_user_paths(
+    env_var: &'static str,
+    env_override: Option<&Path>,
+    known_paths: &[&str],
+    user_paths: &[PathBuf],
+    path_names: &[&str],
+) -> Result<PathBuf, BrowserError> {
     if let Some(override_path) = env_override {
         if !override_path.as_os_str().is_empty() {
             return if override_path.is_file() {
@@ -239,6 +368,12 @@ fn find_binary_with(
         let path = Path::new(candidate);
         if path.is_file() {
             return Ok(path.to_path_buf());
+        }
+    }
+
+    for path in user_paths {
+        if path.is_file() {
+            return Ok(path.clone());
         }
     }
 
@@ -368,6 +503,52 @@ mod tests {
                 browser.kind,
                 browser.path.display()
             );
+        }
+    }
+
+    #[test]
+    fn user_candidates_from_env_covers_current_platform() {
+        let home = Path::new("/home/testuser");
+        let local = Path::new(r"C:\Users\testuser\AppData\Local");
+        let chromium = user_candidates_from_env(BrowserKind::Chromium, Some(home), Some(local));
+        let firefox = user_candidates_from_env(BrowserKind::Firefox, Some(home), Some(local));
+        if cfg!(target_os = "macos") {
+            assert!(chromium.iter().any(|p| p
+                .to_string_lossy()
+                .contains("Applications/Google Chrome.app")));
+            assert!(firefox
+                .iter()
+                .any(|p| p.to_string_lossy().contains("Applications/Firefox.app")));
+        } else if cfg!(target_os = "linux") {
+            assert!(chromium
+                .iter()
+                .any(|p| p.to_string_lossy().contains(".local/bin/chromium")));
+            assert!(firefox
+                .iter()
+                .any(|p| p.to_string_lossy().contains(".local/bin/firefox")));
+        } else if cfg!(target_os = "windows") {
+            assert!(chromium.iter().any(|p| p
+                .to_string_lossy()
+                .contains("Google\\Chrome\\Application\\chrome.exe")));
+            assert!(firefox
+                .iter()
+                .any(|p| p.to_string_lossy().contains("Mozilla Firefox\\firefox.exe")));
+        }
+    }
+
+    #[test]
+    fn find_binary_with_user_paths_selects_existing_user_binary() {
+        if let Ok(exe) = std::env::current_exe() {
+            let user_paths = vec![PathBuf::from("/definitely/not/here"), exe.clone()];
+            let found = find_binary_with_user_paths(
+                CHROME_PATH_ENV,
+                None,
+                &["/definitely/not/system"],
+                &user_paths,
+                &[],
+            )
+            .ok();
+            assert_eq!(found, Some(exe));
         }
     }
 }
