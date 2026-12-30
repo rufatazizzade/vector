@@ -153,7 +153,7 @@ pub enum RuntimeError {
     #[error("cdp error: {0}")]
     Cdp(#[from] CdpError),
     /// Target element reference does not exist in the current snapshot.
-    #[error("unknown element ref '{0}'; run snapshot first")]
+    #[error("unknown or stale element ref '{0}'; refs are invalidated after navigation or reload — call vector_snapshot first")]
     UnknownRef(String),
     /// Target element could not be resolved to a live DOM object.
     #[error("failed to resolve element ref '{0}': {1}")]
@@ -416,6 +416,22 @@ impl LiveBrowser {
         )
         .await;
 
+        if let Some(ref vp) = config.context.viewport {
+            if vp.width > 0 && vp.height > 0 {
+                let params = emulation::SetDeviceMetricsOverrideParams {
+                    width: i64::from(vp.width),
+                    height: i64::from(vp.height),
+                    device_scale_factor: vp.device_scale_factor,
+                    mobile: false,
+                    screen_width: Some(i64::from(vp.width)),
+                    screen_height: Some(i64::from(vp.height)),
+                    position_x: None,
+                    position_y: None,
+                };
+                emulation::set_device_metrics_override(&client, &params, Some(&session_id)).await?;
+            }
+        }
+
         let telemetry = Arc::new(Mutex::new(TelemetryBuffer::default()));
         let telemetry_bg = Arc::clone(&telemetry);
         let nav_tracker = Arc::new(Mutex::new(NavTracker::default()));
@@ -633,7 +649,12 @@ impl LiveBrowser {
     }
 
     /// Reloads the current page and waits for `readyState` to settle.
+    ///
+    /// Invalidates the cached snapshot and increments the snapshot generation so
+    /// stale element refs from before the reload cannot be reused.
     pub async fn reload(&mut self) -> Result<String, RuntimeError> {
+        self.last_snapshot = None;
+        self.generation = self.generation.saturating_add(1);
         let _ = self.eval_string("window.location.reload(); 'ok'").await?;
         tokio::time::sleep(Duration::from_millis(100)).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1550,6 +1571,25 @@ mod tests {
                 status: Some(302),
                 url: "http://localhost/old".to_string(),
             }]
+        );
+    }
+
+    #[test]
+    fn unknown_ref_error_mentions_stale_reload_and_snapshot() {
+        let err = RuntimeError::UnknownRef("e42".to_string());
+        let msg = err.to_string();
+        assert!(msg.contains("e42"), "message should include ref id: {msg}");
+        assert!(
+            msg.contains("stale"),
+            "message should mention stale refs: {msg}"
+        );
+        assert!(
+            msg.contains("reload"),
+            "message should mention reload invalidation: {msg}"
+        );
+        assert!(
+            msg.contains("vector_snapshot"),
+            "message should instruct caller to run vector_snapshot: {msg}"
         );
     }
 }
