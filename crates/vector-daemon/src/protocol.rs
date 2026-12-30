@@ -87,6 +87,8 @@ pub enum DaemonCommand {
         /// Input trace file path to replay.
         trace: String,
     },
+    /// Drain captured network HTTP statuses, failed requests, console messages, and exceptions.
+    Telemetry,
     /// Query current daemon and session status.
     Status,
     /// Gracefully shut down the daemon.
@@ -170,6 +172,7 @@ mod tests {
             DaemonCommand::Replay {
                 trace: "/tmp/trace.json".to_string(),
             },
+            DaemonCommand::Telemetry,
             DaemonCommand::Status,
             DaemonCommand::Shutdown,
         ];

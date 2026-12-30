@@ -155,6 +155,15 @@ pub fn tool_definitions() -> Value {
                 },
                 "required": ["trace", "out"]
             }
+        },
+        {
+            "name": "vector_telemetry",
+            "description": "Drain captured network HTTP status codes, failed requests, console logs, and uncaught page exceptions since the last call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
         }
     ])
 }
@@ -206,6 +215,7 @@ pub fn tool_call_to_command(params: &Value) -> Result<DaemonCommand, JsonRpcErro
             let out = require_string(args, "out")?;
             Ok(DaemonCommand::Compile { trace, out })
         }
+        "vector_telemetry" => Ok(DaemonCommand::Telemetry),
         other => Err(JsonRpcError {
             code: -32602,
             message: format!("unknown tool: {other}"),
@@ -386,6 +396,7 @@ mod tests {
                 "vector_click",
                 "vector_fill",
                 "vector_compile",
+                "vector_telemetry",
             ]
         );
 
@@ -474,6 +485,9 @@ mod tests {
                 out: "s.json".to_string()
             }
         );
+
+        let telemetry = tool_call_to_command(&json!({ "name": "vector_telemetry" }))?;
+        assert_eq!(telemetry, DaemonCommand::Telemetry);
 
         Ok(())
     }
