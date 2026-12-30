@@ -3,6 +3,7 @@
 
 pub mod audit;
 pub mod error;
+pub mod flake;
 pub mod heal;
 pub mod loop_guard;
 pub mod openai;
@@ -16,6 +17,7 @@ pub use audit::{
     AuditSeverity, AuditSummary,
 };
 pub use error::AgentError;
+pub use flake::{diagnose_flake, FlakeCause, FlakeDiagnosis, FlakeSignals};
 pub use heal::{
     format_unified_diff, heal_locator, propose_heals, BrokenLocator, HealPatch, HealProposal,
 };
