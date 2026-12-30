@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use vector_daemon::{DaemonClient, DaemonCommand};
+use vector_daemon::{DaemonClient, DaemonCommand, DaemonResponse};
 
 /// MCP protocol version advertised during `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -155,6 +155,15 @@ pub fn tool_definitions() -> Value {
                 },
                 "required": ["trace", "out"]
             }
+        },
+        {
+            "name": "vector_screenshot",
+            "description": "Capture a PNG screenshot of the current page for visual inspection.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
         }
     ])
 }
@@ -206,6 +215,7 @@ pub fn tool_call_to_command(params: &Value) -> Result<DaemonCommand, JsonRpcErro
             let out = require_string(args, "out")?;
             Ok(DaemonCommand::Compile { trace, out })
         }
+        "vector_screenshot" => Ok(DaemonCommand::Screenshot),
         other => Err(JsonRpcError {
             code: -32602,
             message: format!("unknown tool: {other}"),
@@ -246,6 +256,38 @@ pub fn handle_static_request(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
     Some(response)
 }
 
+/// Format a [`DaemonResponse`] as an MCP `tools/call` result payload.
+///
+/// Image payloads (e.g. from `vector_screenshot`) are returned using MCP's
+/// native `{ "type": "image", "data": "...", "mimeType": "..." }` content block.
+fn format_tool_result(daemon_resp: &DaemonResponse) -> Value {
+    if daemon_resp.ok {
+        if let Some(result) = &daemon_resp.result {
+            if let (Some(data), Some(mime_type)) = (
+                result.get("data").and_then(Value::as_str),
+                result.get("mime_type").and_then(Value::as_str),
+            ) {
+                if mime_type.starts_with("image/") {
+                    return json!({
+                        "content": [{
+                            "type": "image",
+                            "data": data,
+                            "mimeType": mime_type
+                        }],
+                        "isError": false
+                    });
+                }
+            }
+        }
+    }
+    let text = serde_json::to_string(daemon_resp)
+        .unwrap_or_else(|err| format!("{{\"ok\":false,\"error\":\"{err}\"}}"));
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": !daemon_resp.ok
+    })
+}
+
 /// Handle any MCP JSON-RPC 2.0 request, dispatching `tools/call` to the daemon client.
 pub async fn handle_mcp_request(
     req: &JsonRpcRequest,
@@ -270,17 +312,7 @@ pub async fn handle_mcp_request(
     };
 
     let response = match client.send(command).await {
-        Ok(daemon_resp) => {
-            let text = serde_json::to_string(&daemon_resp)
-                .unwrap_or_else(|err| format!("{{\"ok\":false,\"error\":\"{err}\"}}"));
-            JsonRpcResponse::ok(
-                req.id.clone(),
-                json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "isError": !daemon_resp.ok
-                }),
-            )
-        }
+        Ok(daemon_resp) => JsonRpcResponse::ok(req.id.clone(), format_tool_result(&daemon_resp)),
         Err(err) => JsonRpcResponse::ok(
             req.id.clone(),
             json!({
@@ -386,6 +418,7 @@ mod tests {
                 "vector_click",
                 "vector_fill",
                 "vector_compile",
+                "vector_screenshot",
             ]
         );
 
@@ -475,6 +508,9 @@ mod tests {
             }
         );
 
+        let screenshot = tool_call_to_command(&json!({ "name": "vector_screenshot" }))?;
+        assert_eq!(screenshot, DaemonCommand::Screenshot);
+
         Ok(())
     }
 
@@ -491,5 +527,21 @@ mod tests {
             "arguments": {}
         }));
         assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn formats_image_payload_as_mcp_image_content() {
+        let daemon_resp = DaemonResponse::ok(
+            "req-1",
+            json!({
+                "mime_type": "image/png",
+                "data": "iVBORw0KGgo="
+            }),
+        );
+        let formatted = format_tool_result(&daemon_resp);
+        assert_eq!(formatted["isError"], json!(false));
+        assert_eq!(formatted["content"][0]["type"], json!("image"));
+        assert_eq!(formatted["content"][0]["mimeType"], json!("image/png"));
+        assert_eq!(formatted["content"][0]["data"], json!("iVBORw0KGgo="));
     }
 }
