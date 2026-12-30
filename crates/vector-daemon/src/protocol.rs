@@ -3,6 +3,10 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+fn default_wait_timeout_ms() -> u64 {
+    5_000
+}
+
 /// Default Unix domain socket path for the Vector daemon.
 pub const DEFAULT_SOCKET_PATH: &str = "/tmp/vector-daemon.sock";
 
@@ -87,6 +91,20 @@ pub enum DaemonCommand {
         /// Input trace file path to replay.
         trace: String,
     },
+    /// Reload the active page.
+    Reload,
+    /// Wait for visible text, a CSS selector, or page load completion.
+    Wait {
+        /// Optional visible text substring to wait for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        /// Optional CSS selector to wait for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<String>,
+        /// Maximum time to wait in milliseconds.
+        #[serde(default = "default_wait_timeout_ms")]
+        timeout_ms: u64,
+    },
     /// Query current daemon and session status.
     Status,
     /// Gracefully shut down the daemon.
@@ -169,6 +187,12 @@ mod tests {
             },
             DaemonCommand::Replay {
                 trace: "/tmp/trace.json".to_string(),
+            },
+            DaemonCommand::Reload,
+            DaemonCommand::Wait {
+                text: Some("Ready".to_string()),
+                selector: None,
+                timeout_ms: 3_000,
             },
             DaemonCommand::Status,
             DaemonCommand::Shutdown,
