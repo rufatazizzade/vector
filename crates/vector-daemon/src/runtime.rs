@@ -23,6 +23,59 @@ use vector_dom::{
     SemanticSnapshot, SnapshotBuilder, SnapshotBuilderConfig,
 };
 
+const MAX_SNAPSHOT_DEPTH: usize = 12;
+
+fn is_structural_indent_role(role: &str) -> bool {
+    let r = SemanticRole::from_ax_role(role);
+    !matches!(
+        r,
+        SemanticRole::Document
+            | SemanticRole::Generic
+            | SemanticRole::Presentation
+            | SemanticRole::None
+    )
+}
+
+/// Compute compact visual indentation depth for each AX node, skipping
+/// ignored nodes and empty `generic`/`none`/`document` wrapper ancestors.
+fn compute_ax_depths(nodes: &[accessibility::AxNode]) -> HashMap<String, usize> {
+    let meta: HashMap<&str, (Option<&str>, bool)> = nodes
+        .iter()
+        .map(|n| {
+            let role = n
+                .role
+                .as_ref()
+                .and_then(|v| v.value.as_ref())
+                .and_then(|v| v.as_str())
+                .unwrap_or("generic");
+            let counts = !n.ignored && is_structural_indent_role(role);
+            (n.node_id.as_str(), (n.parent_id.as_deref(), counts))
+        })
+        .collect();
+
+    let mut depths = HashMap::with_capacity(nodes.len());
+    for node in nodes {
+        let mut depth: usize = 0;
+        let mut cur = node.parent_id.as_deref();
+        let mut hops = 0usize;
+        while let Some(parent_id) = cur {
+            if hops >= 128 || depth >= MAX_SNAPSHOT_DEPTH {
+                break;
+            }
+            hops += 1;
+            let Some(&(next_parent, counts)) = meta.get(parent_id) else {
+                break;
+            };
+            if counts {
+                depth += 1;
+            }
+            cur = next_parent;
+        }
+        depths.insert(node.node_id.clone(), depth);
+    }
+    depths
+}
+
 /// Errors produced by [`LiveBrowser`].
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -436,6 +489,7 @@ impl LiveBrowser {
         let frame_id = self.target_id.as_str().to_string();
         let session_str = self.session_id.as_str().to_string();
 
+        let ax_depths = compute_ax_depths(&ax.nodes);
         let mut interactive_ids: HashSet<i64> = HashSet::new();
         let mut raw_nodes: Vec<RawNodeInput> = ax
             .nodes
@@ -445,6 +499,7 @@ impl LiveBrowser {
                 if node.ignored {
                     return None;
                 }
+                let depth = ax_depths.get(&node.node_id).copied().unwrap_or(0);
                 let backend_node_id = node.backend_dom_node_id?.as_i64();
                 let role_str = node
                     .role
@@ -514,6 +569,7 @@ impl LiveBrowser {
                     ignored: false,
                     visible: true,
                     opacity: Some(1.0),
+                    depth,
                     ..RawNodeInput::default()
                 })
             })
@@ -919,5 +975,53 @@ impl ActionBackend for CdpActionBackend {
                     .unwrap_or_else(|| "http error or failed request".to_string()),
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_ax_node(
+        node_id: &str,
+        parent_id: Option<&str>,
+        role: &str,
+        ignored: bool,
+    ) -> accessibility::AxNode {
+        accessibility::AxNode {
+            node_id: node_id.to_string(),
+            ignored,
+            role: Some(accessibility::AxValue {
+                value_type: "role".to_string(),
+                value: Some(serde_json::Value::String(role.to_string())),
+            }),
+            chrome_role: None,
+            name: None,
+            description: None,
+            value: None,
+            properties: None,
+            parent_id: parent_id.map(str::to_string),
+            child_ids: None,
+            backend_dom_node_id: None,
+            frame_id: None,
+        }
+    }
+
+    #[test]
+    fn compute_ax_depths_skips_document_generic_and_ignored_ancestors() {
+        let nodes = vec![
+            make_ax_node("root", None, "RootWebArea", false),
+            make_ax_node("main", Some("root"), "main", false),
+            make_ax_node("wrap", Some("main"), "generic", false),
+            make_ax_node("ign", Some("wrap"), "region", true),
+            make_ax_node("card", Some("ign"), "region", false),
+            make_ax_node("link", Some("card"), "link", false),
+        ];
+
+        let depths = compute_ax_depths(&nodes);
+        assert_eq!(depths.get("root"), Some(&0));
+        assert_eq!(depths.get("main"), Some(&0));
+        assert_eq!(depths.get("card"), Some(&1));
+        assert_eq!(depths.get("link"), Some(&2));
     }
 }
