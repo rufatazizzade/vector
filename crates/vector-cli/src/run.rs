@@ -12,7 +12,9 @@ use vector_agent::{
 };
 use vector_browser::LaunchConfig;
 use vector_compile::{compile_trace, CompileOptions};
-use vector_daemon::LiveBrowser;
+use vector_daemon::{
+    flush_screencast_frames, LiveBrowser, StartScreencastParams, DEFAULT_SCREENCAST_CAPACITY,
+};
 use vector_dom::{format_snapshot, synthesize_locators, ElementRef};
 use vector_trace::{StepOutcome, TraceDocument, TraceHeader, TraceOperation, TraceStep};
 
@@ -29,6 +31,7 @@ pub struct RunOptions {
     pub headful: bool,
     pub out_spec: Option<String>,
     pub out_trace: Option<String>,
+    pub record_on_failure: Option<String>,
 }
 
 struct LiveToolExecutor {
@@ -234,6 +237,20 @@ pub async fn run_agent(opts: RunOptions) -> Result<()> {
     .await?;
 
     let mut header = TraceHeader::new("vector-run").with_goal(&opts.goal);
+    if opts.record_on_failure.is_some() {
+        let sc_params = StartScreencastParams {
+            format: Some("jpeg".to_string()),
+            quality: Some(70),
+            every_nth_frame: Some(1),
+            ..StartScreencastParams::default()
+        };
+        if let Err(err) = browser
+            .start_screencast(sc_params, DEFAULT_SCREENCAST_CAPACITY)
+            .await
+        {
+            eprintln!("Warning: failed to start screencast recording: {err}");
+        }
+    }
     if let Some(url) = &opts.start_url {
         browser.navigate(url).await?;
         header = header.with_start_url(url);
@@ -275,6 +292,30 @@ pub async fn run_agent(opts: RunOptions) -> Result<()> {
             let spec = compile_trace(&doc, &CompileOptions::default())?;
             tokio::fs::write(&spec_path, spec).await?;
             eprintln!("Compiled Playwright spec to {spec_path}");
+        }
+    }
+
+    let recorded_frames = if opts.record_on_failure.is_some() {
+        let mut b = browser.lock().await;
+        b.stop_screencast().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    if let Some(dir) = &opts.record_on_failure {
+        if !result.success {
+            match flush_screencast_frames(dir, &recorded_frames).await {
+                Ok(written) if !written.is_empty() => {
+                    eprintln!(
+                        "Saved {} screencast frame(s) + manifest to {dir}",
+                        recorded_frames.len()
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("Warning: failed to flush screencast frames to {dir}: {err}");
+                }
+            }
         }
     }
 

@@ -289,6 +289,48 @@ pub mod page {
         pub timestamp: f64,
     }
 
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct StartScreencastParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub format: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub quality: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub max_width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub max_height: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub every_nth_frame: Option<u32>,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct ScreencastFrameMetadata {
+        pub offset_top: f64,
+        pub page_scale_factor: f64,
+        pub device_width: f64,
+        pub device_height: f64,
+        pub scroll_offset_x: f64,
+        pub scroll_offset_y: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub timestamp: Option<f64>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct ScreencastFrameEvent {
+        pub data: String,
+        pub metadata: ScreencastFrameMetadata,
+        pub session_id: i64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct ScreencastFrameAckParams {
+        pub session_id: i64,
+    }
+
     pub async fn enable(client: &CdpClient, session_id: Option<&SessionId>) -> CdpResult<()> {
         let _: Value = client.send_no_params("Page.enable", session_id).await?;
         Ok(())
@@ -350,6 +392,38 @@ pub mod page {
     ) -> CdpResult<()> {
         let _: Value = client
             .send("Page.setDocumentContent", params, session_id)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn start_screencast(
+        client: &CdpClient,
+        params: &StartScreencastParams,
+        session_id: Option<&SessionId>,
+    ) -> CdpResult<()> {
+        let _: Value = client
+            .send("Page.startScreencast", params, session_id)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn stop_screencast(
+        client: &CdpClient,
+        session_id: Option<&SessionId>,
+    ) -> CdpResult<()> {
+        let _: Value = client
+            .send_no_params("Page.stopScreencast", session_id)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn screencast_frame_ack(
+        client: &CdpClient,
+        params: &ScreencastFrameAckParams,
+        session_id: Option<&SessionId>,
+    ) -> CdpResult<()> {
+        let _: Value = client
+            .send("Page.screencastFrameAck", params, session_id)
             .await?;
         Ok(())
     }

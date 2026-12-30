@@ -114,6 +114,9 @@ enum Commands {
         /// Output path for recorded JSONL trace.
         #[arg(long)]
         trace_out: Option<String>,
+        /// Save CDP screencast JPEG frames + manifest.json to this directory on failure.
+        #[arg(long)]
+        record_on_failure: Option<String>,
     },
     /// Propose a healed replacement for a broken Playwright locator against a live page.
     Heal {
@@ -187,6 +190,9 @@ enum Commands {
         /// Save PNG screenshots to this directory for any page with error-level findings.
         #[arg(long)]
         screenshot_dir: Option<String>,
+        /// Save CDP screencast JPEG frames + manifest.json to this directory on failure.
+        #[arg(long)]
+        record_on_failure: Option<String>,
         /// Optional file path to write the rendered audit report instead of stdout.
         #[arg(long)]
         report_out: Option<String>,
@@ -325,6 +331,7 @@ async fn main() -> Result<()> {
             headful,
             out,
             trace_out,
+            record_on_failure,
         } => {
             run::run_agent(run::RunOptions {
                 goal,
@@ -337,6 +344,7 @@ async fn main() -> Result<()> {
                 headful,
                 out_spec: out,
                 out_trace: trace_out,
+                record_on_failure,
             })
             .await?;
         }
@@ -384,6 +392,7 @@ async fn main() -> Result<()> {
             max_pages,
             emit_regression,
             screenshot_dir,
+            record_on_failure,
             report_out,
             headful,
         } => {
@@ -398,6 +407,7 @@ async fn main() -> Result<()> {
                 max_pages,
                 emit_regression,
                 screenshot_dir,
+                record_on_failure,
                 report_out,
                 headful,
             })

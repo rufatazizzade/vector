@@ -11,7 +11,10 @@ use vector_agent::{
     AuditSeverity,
 };
 use vector_browser::{ConsoleLevel, LaunchConfig};
-use vector_daemon::{LiveBrowser, StorageState};
+use vector_daemon::{
+    flush_screencast_frames, LiveBrowser, StartScreencastParams, StorageState,
+    DEFAULT_SCREENCAST_CAPACITY,
+};
 
 /// Output format for `vector audit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +51,7 @@ pub struct AuditOptions {
     pub max_pages: usize,
     pub emit_regression: Option<String>,
     pub screenshot_dir: Option<String>,
+    pub record_on_failure: Option<String>,
     pub report_out: Option<String>,
     pub headful: bool,
 }
@@ -105,6 +109,21 @@ pub async fn run_audit(opts: AuditOptions) -> Result<()> {
     if let Some(state_path) = &opts.storage_state {
         let state = StorageState::load_from_file(state_path).await?;
         browser.import_storage_state(&state).await?;
+    }
+
+    if opts.record_on_failure.is_some() {
+        let sc_params = StartScreencastParams {
+            format: Some("jpeg".to_string()),
+            quality: Some(70),
+            every_nth_frame: Some(1),
+            ..StartScreencastParams::default()
+        };
+        if let Err(err) = browser
+            .start_screencast(sc_params, DEFAULT_SCREENCAST_CAPACITY)
+            .await
+        {
+            eprintln!("Warning: failed to start screencast recording: {err}");
+        }
     }
 
     let origin = extract_origin(&opts.url);
@@ -275,6 +294,12 @@ pub async fn run_audit(opts: AuditOptions) -> Result<()> {
         }
     }
 
+    let recorded_frames = if opts.record_on_failure.is_some() {
+        browser.stop_screencast().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let _ = browser.close().await;
 
     let title_label = if opts.crawl {
@@ -284,6 +309,23 @@ pub async fn run_audit(opts: AuditOptions) -> Result<()> {
     };
     let report = AuditReport::new(first_url, title_label, Utc::now().to_rfc3339(), findings)
         .with_screenshots(screenshots);
+
+    if let Some(dir) = &opts.record_on_failure {
+        if !report.is_clean() {
+            match flush_screencast_frames(dir, &recorded_frames).await {
+                Ok(written) if !written.is_empty() => {
+                    eprintln!(
+                        "Saved {} screencast frame(s) + manifest to {dir}",
+                        recorded_frames.len()
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("Warning: failed to flush screencast frames to {dir}: {err}");
+                }
+            }
+        }
+    }
 
     if let Some(spec_path) = &opts.emit_regression {
         let path = std::path::Path::new(spec_path);
