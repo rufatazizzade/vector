@@ -155,6 +155,37 @@ pub fn tool_definitions() -> Value {
                 },
                 "required": ["trace", "out"]
             }
+        },
+        {
+            "name": "vector_reload",
+            "description": "Reload the active page and wait for it to settle.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        },
+        {
+            "name": "vector_wait",
+            "description": "Wait for visible text, a CSS selector, or document load completion.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "Optional visible text substring to wait for."
+                    },
+                    "selector": {
+                        "type": "string",
+                        "description": "Optional CSS selector to wait for."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "description": "Maximum wait duration in milliseconds (default 5000, max 30000)."
+                    }
+                },
+                "required": []
+            }
         }
     ])
 }
@@ -205,6 +236,23 @@ pub fn tool_call_to_command(params: &Value) -> Result<DaemonCommand, JsonRpcErro
             let trace = require_string(args, "trace")?;
             let out = require_string(args, "out")?;
             Ok(DaemonCommand::Compile { trace, out })
+        }
+        "vector_reload" => Ok(DaemonCommand::Reload),
+        "vector_wait" => {
+            let text = args.get("text").and_then(Value::as_str).map(str::to_string);
+            let selector = args
+                .get("selector")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(5_000);
+            Ok(DaemonCommand::Wait {
+                text,
+                selector,
+                timeout_ms,
+            })
         }
         other => Err(JsonRpcError {
             code: -32602,
@@ -386,6 +434,8 @@ mod tests {
                 "vector_click",
                 "vector_fill",
                 "vector_compile",
+                "vector_reload",
+                "vector_wait",
             ]
         );
 
@@ -472,6 +522,22 @@ mod tests {
             DaemonCommand::Compile {
                 trace: "t.json".to_string(),
                 out: "s.json".to_string()
+            }
+        );
+
+        let reload = tool_call_to_command(&json!({ "name": "vector_reload" }))?;
+        assert_eq!(reload, DaemonCommand::Reload);
+
+        let wait = tool_call_to_command(&json!({
+            "name": "vector_wait",
+            "arguments": { "text": "Loaded", "timeout_ms": 2500 }
+        }))?;
+        assert_eq!(
+            wait,
+            DaemonCommand::Wait {
+                text: Some("Loaded".to_string()),
+                selector: None,
+                timeout_ms: 2500,
             }
         );
 

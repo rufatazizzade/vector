@@ -411,6 +411,56 @@ impl LiveBrowser {
         self.eval_string("window.location.href").await
     }
 
+    /// Reloads the current page and waits for `readyState` to settle.
+    pub async fn reload(&mut self) -> Result<String, RuntimeError> {
+        let _ = self.eval_string("window.location.reload(); 'ok'").await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(state) = self.eval_string("document.readyState").await {
+                if state == "complete" || state == "interactive" {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.current_url().await
+    }
+
+    /// Waits for visible text, a CSS selector, or `document.readyState === 'complete'`.
+    pub async fn wait_for(
+        &mut self,
+        text: Option<&str>,
+        selector: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<(), RuntimeError> {
+        let clamped_ms = timeout_ms.clamp(100, 30_000);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(clamped_ms);
+
+        let expr = if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
+            let encoded = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".to_string());
+            format!("Boolean(document.querySelector({encoded})) ? 'ready' : 'pending'")
+        } else if let Some(txt) = text.filter(|s| !s.is_empty()) {
+            let encoded = serde_json::to_string(txt).unwrap_or_else(|_| "\"\"".to_string());
+            format!("((document.body && document.body.innerText) || '').includes({encoded}) ? 'ready' : 'pending'")
+        } else {
+            "document.readyState === 'complete' ? 'ready' : 'pending'".to_string()
+        };
+
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(status) = self.eval_string(&expr).await {
+                if status == "ready" {
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        Err(RuntimeError::JavaScript(format!(
+            "timed out after {clamped_ms}ms waiting for page condition"
+        )))
+    }
+
     /// Returns the current page title.
     pub async fn title(&self) -> Result<String, RuntimeError> {
         self.eval_string("document.title").await
