@@ -16,12 +16,31 @@ use vector_browser::{
     BrowserError, BrowserProcess, ConsoleEntry, ConsoleLevel, LaunchConfig, NetworkEntry,
     PageException, TelemetryBuffer, TelemetrySnapshot,
 };
-use vector_cdp::domains::{accessibility, dom, dom_snapshot, network, page, runtime, target};
+use vector_cdp::domains::{
+    accessibility, dom, dom_snapshot, input, network, page, runtime, target,
+};
 use vector_cdp::{BackendNodeId, CdpClient, CdpError, SessionId, TargetId};
 use vector_dom::{
     format_snapshot, BoundingBox, ElementRef, NodeState, RawNodeInput, SemanticRole,
     SemanticSnapshot, SnapshotBuilder, SnapshotBuilderConfig,
 };
+
+fn map_key_spec(key: &str) -> (Option<String>, Option<i64>, Option<String>) {
+    match key {
+        "Enter" => (Some("Enter".to_string()), Some(13), Some("\r".to_string())),
+        "Tab" => (Some("Tab".to_string()), Some(9), None),
+        "Escape" | "Esc" => (Some("Escape".to_string()), Some(27), None),
+        "Backspace" => (Some("Backspace".to_string()), Some(8), None),
+        "Delete" => (Some("Delete".to_string()), Some(46), None),
+        "ArrowUp" => (Some("ArrowUp".to_string()), Some(38), None),
+        "ArrowDown" => (Some("ArrowDown".to_string()), Some(40), None),
+        "ArrowLeft" => (Some("ArrowLeft".to_string()), Some(37), None),
+        "ArrowRight" => (Some("ArrowRight".to_string()), Some(39), None),
+        " " | "Space" => (Some("Space".to_string()), Some(32), Some(" ".to_string())),
+        single if single.chars().count() == 1 => (None, None, Some(single.to_string())),
+        _ => (None, None, None),
+    }
+}
 
 /// Errors produced by [`LiveBrowser`].
 #[derive(Debug, Error)]
@@ -687,6 +706,89 @@ impl LiveBrowser {
         )
         .await?;
         Ok(())
+    }
+
+    /// Selects an option by value or visible label on a `<select>` element referenced by `ref_id`.
+    pub async fn select(&mut self, ref_id: &str, value: &str) -> Result<(), RuntimeError> {
+        let object_id = self.resolve_ref(ref_id).await?;
+        let arg = runtime::CallArgument {
+            value: Some(serde_json::Value::String(value.to_string())),
+            ..runtime::CallArgument::default()
+        };
+        self.call_on_object(
+            &object_id,
+            "function(target) { \
+                if (!this || this.tagName?.toLowerCase() !== 'select') { \
+                    throw new Error('target element is not a <select>'); \
+                } \
+                const options = Array.from(this.options || []); \
+                const opt = options.find(o => o.value === target || (o.textContent || '').trim() === target); \
+                if (!opt) { \
+                    throw new Error('option not found: ' + target); \
+                } \
+                this.scrollIntoView({ block: 'center' }); \
+                this.value = opt.value; \
+                this.dispatchEvent(new Event('input', { bubbles: true })); \
+                this.dispatchEvent(new Event('change', { bubbles: true })); \
+                return true; \
+            }",
+            Some(vec![arg]),
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(())
+    }
+
+    /// Dispatches a keyboard key press (`KeyDown` + `KeyUp`) to the active page.
+    pub async fn press_key(&mut self, key: &str) -> Result<(), RuntimeError> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return Err(RuntimeError::JavaScript(
+                "key must not be empty".to_string(),
+            ));
+        }
+        let (code, vk, text) = map_key_spec(trimmed);
+        let key_down = input::DispatchKeyEventParams {
+            event_type: input::KeyEventType::KeyDown,
+            modifiers: None,
+            timestamp: None,
+            text: text.clone(),
+            unmodified_text: text,
+            key_identifier: None,
+            code: code.clone(),
+            key: Some(trimmed.to_string()),
+            windows_virtual_key_code: vk,
+            native_virtual_key_code: vk,
+            auto_repeat: None,
+            is_keypad: None,
+            is_system_key: None,
+        };
+        let key_up = input::DispatchKeyEventParams {
+            event_type: input::KeyEventType::KeyUp,
+            modifiers: None,
+            timestamp: None,
+            text: None,
+            unmodified_text: None,
+            key_identifier: None,
+            code,
+            key: Some(trimmed.to_string()),
+            windows_virtual_key_code: vk,
+            native_virtual_key_code: vk,
+            auto_repeat: None,
+            is_keypad: None,
+            is_system_key: None,
+        };
+        input::dispatch_key_event(&self.client, &key_down, Some(&self.session_id)).await?;
+        input::dispatch_key_event(&self.client, &key_up, Some(&self.session_id)).await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(())
+    }
+
+    /// Navigates back in browser history and returns the resulting URL.
+    pub async fn go_back(&mut self) -> Result<String, RuntimeError> {
+        let _ = self.eval_string("window.history.back(); 'ok'").await?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        self.current_url().await
     }
 
     /// Captures the current page as a base64-encoded PNG via `Page.captureScreenshot`.
