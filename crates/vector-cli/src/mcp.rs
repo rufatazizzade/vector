@@ -111,6 +111,10 @@ pub fn tool_definitions() -> Value {
                     "url": {
                         "type": "string",
                         "description": "Destination URL to open."
+                    },
+                    "headful": {
+                        "type": "boolean",
+                        "description": "Optional runtime toggle: set true for a visible browser window or false for headless. Restarts the daemon if the mode changes."
                     }
                 },
                 "required": ["url"]
@@ -555,14 +559,25 @@ pub fn parse_settle_ms(params: &Value) -> u64 {
         .min(MAX_SETTLE_MS)
 }
 
-/// Spawn `vector --socket <path> daemon start` detached and wait until it responds to `Status`.
+/// Parse an optional `headful` boolean parameter from tool call arguments.
+pub fn parse_optional_headful(params: &Value) -> Option<bool> {
+    params
+        .get("arguments")
+        .and_then(|a| a.get("headful"))
+        .and_then(Value::as_bool)
+}
+
+/// Spawn `vector --socket <path> daemon start` detached in the requested mode and wait for `Status`.
 ///
 /// Returns the `headless` mode used when launching the daemon.
-async fn ensure_daemon_running(client: &DaemonClient, socket_path: &Path) -> Result<bool, String> {
+async fn ensure_daemon_running_with_mode(
+    client: &DaemonClient,
+    socket_path: &Path,
+    headful: bool,
+) -> Result<bool, String> {
     let exe = std::env::current_exe()
         .map_err(|err| format!("failed to locate vector binary for daemon auto-start: {err}"))?;
 
-    let headful = headful_requested_from_env();
     let mut cmd = Command::new(exe);
     cmd.arg("--socket")
         .arg(socket_path)
@@ -610,10 +625,28 @@ async fn ensure_daemon_running(client: &DaemonClient, socket_path: &Path) -> Res
     }
 }
 
+/// Restart the daemon on `socket_path` in the requested headful/headless mode.
+async fn restart_daemon_with_mode(
+    client: &DaemonClient,
+    socket_path: &Path,
+    headful: bool,
+) -> Result<bool, String> {
+    let _ = client.send(DaemonCommand::Shutdown).await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if client.send(DaemonCommand::Status).await.is_err() {
+            break;
+        }
+        tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+    }
+    ensure_daemon_running_with_mode(client, socket_path, headful).await
+}
+
 async fn send_with_autostart(
     client: &DaemonClient,
     socket_path: Option<&Path>,
     command: DaemonCommand,
+    preferred_headful: Option<bool>,
 ) -> Result<(DaemonResponse, Option<bool>), String> {
     match client.send(command.clone()).await {
         Ok(resp) => Ok((resp, None)),
@@ -625,7 +658,8 @@ async fn send_with_autostart(
             if !is_daemon_unreachable(&msg) {
                 return Err(msg);
             }
-            let headless = ensure_daemon_running(client, path).await?;
+            let headful = preferred_headful.unwrap_or_else(headful_requested_from_env);
+            let headless = ensure_daemon_running_with_mode(client, path, headful).await?;
             let resp = client
                 .send(command)
                 .await
@@ -855,20 +889,48 @@ pub async fn handle_mcp_request_with_session(
 
     let want_snapshot = parse_snapshot_mode(&req.params);
     let settle_ms = parse_settle_ms(&req.params);
+    let requested_headful = parse_optional_headful(&req.params);
     let capture_after = is_action_command(&command) && want_snapshot != SnapshotMode::None;
     let is_direct_snapshot = matches!(command, DaemonCommand::Snapshot);
     let is_open = matches!(command, DaemonCommand::Open { .. });
     let is_screenshot = matches!(command, DaemonCommand::Screenshot);
     let is_click = matches!(command, DaemonCommand::Click { .. });
 
+    if is_open {
+        if let (Some(want_headful), Some(path)) = (requested_headful, socket_path) {
+            let desired_headless = !want_headful;
+            if *daemon_headless != Some(desired_headless) {
+                match restart_daemon_with_mode(client, path, want_headful).await {
+                    Ok(headless) => {
+                        *daemon_headless = Some(headless);
+                        *last_snapshot = None;
+                    }
+                    Err(err_msg) => {
+                        return Some(JsonRpcResponse::ok(
+                            req.id.clone(),
+                            json!({
+                                "content": [{ "type": "text", "text": err_msg }],
+                                "isError": true
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     if is_screenshot && settle_ms > 0 {
         tokio::time::sleep(Duration::from_millis(settle_ms)).await;
     }
 
-    let response = match send_with_autostart(client, socket_path, command).await {
+    let response = match send_with_autostart(client, socket_path, command, requested_headful).await
+    {
         Ok((mut daemon_resp, started_headless)) => {
             if let Some(headless) = started_headless {
                 *daemon_headless = Some(headless);
+            }
+            if daemon_resp.ok && is_click && settle_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(settle_ms)).await;
             }
             if daemon_resp.ok && is_open {
                 if let Some(Value::Object(map)) = daemon_resp.result.as_mut() {
@@ -894,11 +956,8 @@ pub async fn handle_mcp_request_with_session(
                     *last_snapshot = Some(text.to_string());
                 }
             } else if daemon_resp.ok && capture_after {
-                if is_click && settle_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(settle_ms)).await;
-                }
                 if let Ok((snap_resp, snap_headless)) =
-                    send_with_autostart(client, socket_path, DaemonCommand::Snapshot).await
+                    send_with_autostart(client, socket_path, DaemonCommand::Snapshot, None).await
                 {
                     if let Some(headless) = snap_headless {
                         *daemon_headless = Some(headless);
@@ -1422,6 +1481,48 @@ Title: App
             assert_eq!(prop["type"], json!("integer"));
             assert!(prop["description"].is_string());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parses_optional_headful_and_advertises_in_open_schema(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            parse_optional_headful(&json!({ "name": "vector_open" })),
+            None
+        );
+        assert_eq!(
+            parse_optional_headful(&json!({
+                "name": "vector_open",
+                "arguments": { "url": "https://example.com", "headful": true }
+            })),
+            Some(true)
+        );
+        assert_eq!(
+            parse_optional_headful(&json!({
+                "name": "vector_open",
+                "arguments": { "url": "https://example.com", "headful": false }
+            })),
+            Some(false)
+        );
+        assert_eq!(
+            parse_optional_headful(&json!({
+                "name": "vector_open",
+                "arguments": { "url": "https://example.com", "headful": "yes" }
+            })),
+            None
+        );
+
+        let defs = tool_definitions();
+        let arr = defs.as_array().ok_or("expected tools array")?;
+        let open_tool = arr
+            .iter()
+            .find(|t| t.get("name").and_then(Value::as_str) == Some("vector_open"))
+            .ok_or("missing tool vector_open")?;
+        assert_eq!(
+            open_tool["inputSchema"]["properties"]["headful"]["type"],
+            json!("boolean")
+        );
         Ok(())
     }
 }
