@@ -8,7 +8,10 @@ pub mod storage_state;
 pub mod ui;
 
 pub use client::DaemonClient;
-pub use protocol::{DaemonCommand, DaemonRequest, DaemonResponse, DEFAULT_SOCKET_PATH};
+pub use protocol::{
+    resolve_tcp_addr, DaemonCommand, DaemonRequest, DaemonResponse, DEFAULT_SOCKET_PATH,
+    DEFAULT_TCP_ADDR,
+};
 pub use runtime::{CdpActionBackend, LiveBrowser, RuntimeError};
 pub use server::{
     handle_request, handle_request_async, run_live_server, run_server,
