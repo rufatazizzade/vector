@@ -185,6 +185,29 @@ pub fn handle_request(state: &mut DaemonState, request: DaemonRequest) -> Daemon
         DaemonCommand::Screenshot => {
             DaemonResponse::err(id, "live browser unavailable for screenshot")
         }
+        DaemonCommand::Reload => {
+            state.actions.push("reload".to_string());
+            DaemonResponse::ok(
+                id,
+                json!({ "url": state.current_url, "status": "reloaded" }),
+            )
+        }
+        DaemonCommand::Wait {
+            text,
+            selector,
+            timeout_ms,
+        } => {
+            state.actions.push("wait".to_string());
+            DaemonResponse::ok(
+                id,
+                json!({
+                    "ready": true,
+                    "text": text,
+                    "selector": selector,
+                    "timeout_ms": timeout_ms,
+                }),
+            )
+        }
         DaemonCommand::Status => DaemonResponse::ok(
             id,
             json!({
@@ -406,6 +429,50 @@ pub async fn handle_request_async(
                 Ok(data) => {
                     DaemonResponse::ok(id, json!({ "mime_type": "image/png", "data": data }))
                 }
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::Reload if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser.reload().await {
+                Ok(url) => {
+                    state.current_url = Some(url.clone());
+                    state.actions.push("reload".to_string());
+                    DaemonResponse::ok(id, json!({ "url": url, "status": "reloaded" }))
+                }
+                Err(err) => DaemonResponse::err(id, err.to_string()),
+            }
+        }
+        DaemonCommand::Wait {
+            text,
+            selector,
+            timeout_ms,
+        } if has_live => {
+            state.request_count = state.request_count.saturating_add(1);
+            let id = request.id;
+            let txt = text.clone();
+            let sel = selector.clone();
+            let timeout = *timeout_ms;
+            let Some(browser) = state.browser.as_mut() else {
+                return DaemonResponse::err(id, "live browser unavailable");
+            };
+            match browser
+                .wait_for(txt.as_deref(), sel.as_deref(), timeout)
+                .await
+            {
+                Ok(()) => DaemonResponse::ok(
+                    id,
+                    json!({
+                        "ready": true,
+                        "text": txt,
+                        "selector": sel,
+                        "timeout_ms": timeout,
+                    }),
+                ),
                 Err(err) => DaemonResponse::err(id, err.to_string()),
             }
         }
