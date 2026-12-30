@@ -93,6 +93,8 @@ pub enum DaemonCommand {
     },
     /// Capture a PNG screenshot of the current page as base64.
     Screenshot,
+    /// Drain captured network HTTP statuses, failed requests, console messages, and exceptions.
+    Telemetry,
     /// Reload the active page.
     Reload,
     /// Wait for visible text, a CSS selector, or page load completion.
@@ -191,6 +193,7 @@ mod tests {
                 trace: "/tmp/trace.json".to_string(),
             },
             DaemonCommand::Screenshot,
+            DaemonCommand::Telemetry,
             DaemonCommand::Reload,
             DaemonCommand::Wait {
                 text: Some("Ready".to_string()),
