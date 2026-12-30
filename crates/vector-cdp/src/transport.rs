@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
@@ -14,9 +15,7 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use tracing::{debug, trace, warn};
 
 use crate::error::{CdpError, CdpResult};
-use crate::protocol::{
-    parse_message, CdpEvent, CdpMessage, CdpRequest, CdpResponse, SessionId, TargetId,
-};
+use crate::protocol::{CdpEvent, CdpProtocolError, CdpRequest, SessionId, TargetId};
 
 /// Default timeout applied to CDP commands when not overridden.
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -74,7 +73,28 @@ enum OutboundMessage {
     Close,
 }
 
-type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<CdpResponse>>>>;
+type PendingMap =
+    Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Box<RawValue>, CdpProtocolError>>>>>;
+
+/// Minimal zero-`Value` response envelope so large CDP payloads (e.g. Wikipedia
+/// `DOMSnapshot` / `AXTree`) deserialize directly into typed Rust structs.
+#[derive(Debug, Deserialize)]
+struct RawCdpResponse {
+    id: u64,
+    #[serde(default)]
+    result: Option<Box<RawValue>>,
+    #[serde(default)]
+    error: Option<CdpProtocolError>,
+    #[serde(rename = "sessionId", default)]
+    session_id: Option<SessionId>,
+}
+
+/// Lightweight envelope for classifying incoming frames without materializing `result`.
+#[derive(Debug, Deserialize)]
+struct RawFrameKind {
+    #[serde(default)]
+    id: Option<u64>,
+}
 
 #[derive(Debug)]
 struct CdpClientInner {
@@ -210,7 +230,8 @@ impl CdpClient {
         self.inner.event_tx.subscribe()
     }
 
-    /// Sends a typed CDP command and deserializes its JSON result into `R`.
+    /// Sends a typed CDP command and deserializes its JSON result directly into `R`
+    /// without building an intermediate `serde_json::Value` tree.
     pub async fn send<P, R>(
         &self,
         method: &str,
@@ -222,11 +243,13 @@ impl CdpClient {
         R: DeserializeOwned,
     {
         let value = serde_json::to_value(params)?;
-        let result = self.send_raw(method, Some(value), session_id).await?;
-        Ok(serde_json::from_value(result)?)
+        let raw = self
+            .send_raw_json_with_timeout(method, Some(value), session_id, self.inner.command_timeout)
+            .await?;
+        Ok(serde_json::from_str(raw.get())?)
     }
 
-    /// Sends a CDP command without parameters and deserializes its result into `R`.
+    /// Sends a CDP command without parameters and deserializes its result directly into `R`.
     pub async fn send_no_params<R>(
         &self,
         method: &str,
@@ -235,8 +258,10 @@ impl CdpClient {
     where
         R: DeserializeOwned,
     {
-        let result = self.send_raw(method, None, session_id).await?;
-        Ok(serde_json::from_value(result)?)
+        let raw = self
+            .send_raw_json_with_timeout(method, None, session_id, self.inner.command_timeout)
+            .await?;
+        Ok(serde_json::from_str(raw.get())?)
     }
 
     /// Sends a raw CDP command with optional JSON parameters and optional flattened `sessionId`.
@@ -258,6 +283,19 @@ impl CdpClient {
         session_id: Option<&SessionId>,
         timeout: Duration,
     ) -> CdpResult<Value> {
+        let raw = self
+            .send_raw_json_with_timeout(method, params, session_id, timeout)
+            .await?;
+        Ok(serde_json::from_str(raw.get())?)
+    }
+
+    async fn send_raw_json_with_timeout(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        session_id: Option<&SessionId>,
+        timeout: Duration,
+    ) -> CdpResult<Box<RawValue>> {
         if self.is_closed() {
             return Err(CdpError::Closed);
         }
@@ -287,7 +325,7 @@ impl CdpClient {
         }
 
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(response)) => response.into_result().map_err(CdpError::Protocol),
+            Ok(Ok(res)) => res.map_err(CdpError::Protocol),
             Ok(Err(_)) => Err(CdpError::Closed),
             Err(_) => {
                 let mut pending = self.inner.pending.lock().await;
@@ -396,23 +434,45 @@ async fn handle_text_frame(
     pending: &PendingMap,
     event_tx: &broadcast::Sender<CdpEvent>,
 ) {
-    match parse_message(raw) {
-        Ok(CdpMessage::Response(response)) => {
-            trace!(id = response.id, session_id = ?response.session_id, "received CDP response");
-            let sender = {
-                let mut map = pending.lock().await;
-                map.remove(&response.id)
-            };
-            if let Some(tx) = sender {
-                let _ = tx.send(response);
-            } else {
-                trace!(
-                    id = response.id,
-                    "dropping response for unknown or timed-out request"
-                );
+    let is_response = serde_json::from_str::<RawFrameKind>(raw).is_ok_and(|k| k.id.is_some());
+
+    if is_response {
+        match serde_json::from_str::<RawCdpResponse>(raw) {
+            Ok(response) => {
+                trace!(id = response.id, session_id = ?response.session_id, "received CDP response");
+                let sender = {
+                    let mut map = pending.lock().await;
+                    map.remove(&response.id)
+                };
+                if let Some(tx) = sender {
+                    let outcome = if let Some(err) = response.error {
+                        Err(err)
+                    } else if let Some(result) = response.result {
+                        Ok(result)
+                    } else {
+                        RawValue::from_string("{}".to_owned()).map_err(|e| CdpProtocolError {
+                            code: -32603,
+                            message: e.to_string(),
+                            data: None,
+                        })
+                    };
+                    let _ = tx.send(outcome);
+                } else {
+                    trace!(
+                        id = response.id,
+                        "dropping response for unknown or timed-out request"
+                    );
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to parse incoming CDP response frame");
             }
         }
-        Ok(CdpMessage::Event(event)) => {
+        return;
+    }
+
+    match serde_json::from_str::<CdpEvent>(raw) {
+        Ok(event) => {
             trace!(method = %event.method, session_id = ?event.session_id, "received CDP event");
             let _ = event_tx.send(event);
         }
@@ -458,10 +518,9 @@ mod tests {
         )
         .await;
 
-        let resp = rx.await.unwrap();
-        assert_eq!(resp.id, 42);
-        assert_eq!(resp.session_id, Some(SessionId::from("s-1")));
-        assert_eq!(resp.into_result().unwrap(), json!({ "ok": true }));
+        let raw_result = rx.await.unwrap().unwrap();
+        let value: Value = serde_json::from_str(raw_result.get()).unwrap();
+        assert_eq!(value, json!({ "ok": true }));
         assert!(pending.lock().await.is_empty());
     }
 
