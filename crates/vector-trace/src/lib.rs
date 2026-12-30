@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod io;
+pub mod redact;
 pub mod replay;
 pub mod schema;
 
@@ -9,6 +10,9 @@ pub use error::TraceError;
 pub use io::{
     parse_trace_jsonl, read_trace_jsonl, read_trace_jsonl_async, serialize_trace_jsonl,
     write_trace_jsonl, write_trace_jsonl_async, AsyncTraceWriter, TraceWriter,
+};
+pub use redact::{
+    env_var_for_field, is_sensitive_field, redact_step_secrets, redact_trace_secrets,
 };
 pub use replay::{verify_replay_plan, ReplayReport, ReplayStepOutcome, ReplayStepStatus};
 pub use schema::{
