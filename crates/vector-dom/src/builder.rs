@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{
     BoundingBox, ElementRef, FrameId, NodeState, NodeTarget, SemanticNode, SemanticRole,
-    SemanticSnapshot,
+    SemanticSnapshot, SnapshotMode,
 };
 
 /// Raw AX/DOM node input consumed by [`SnapshotBuilder`].
@@ -108,6 +108,27 @@ pub struct SnapshotBuilderConfig {
     pub viewport: Option<BoundingBox>,
     /// Keep non-interactive semantic nodes (headings, landmarks, text, etc.).
     pub include_non_interactive: bool,
+    /// Visibility/pruning mode for off-screen and clipped element discovery.
+    pub mode: SnapshotMode,
+}
+
+impl SnapshotBuilderConfig {
+    /// Builds a default pruning configuration tuned for the given [`SnapshotMode`].
+    pub fn for_mode(mode: SnapshotMode) -> Self {
+        match mode {
+            SnapshotMode::Visible => Self::default(),
+            SnapshotMode::Interactive => Self {
+                mode: SnapshotMode::Interactive,
+                ..Self::default()
+            },
+            SnapshotMode::Full => Self {
+                prune_clipped: false,
+                include_non_interactive: true,
+                mode: SnapshotMode::Full,
+                ..Self::default()
+            },
+        }
+    }
 }
 
 impl Default for SnapshotBuilderConfig {
@@ -120,6 +141,7 @@ impl Default for SnapshotBuilderConfig {
             prune_empty_generic: true,
             viewport: None,
             include_non_interactive: true,
+            mode: SnapshotMode::default(),
         }
     }
 }
@@ -170,6 +192,13 @@ impl SnapshotBuilder {
     #[must_use]
     pub fn with_viewport(mut self, viewport: BoundingBox) -> Self {
         self.config.viewport = Some(viewport);
+        self
+    }
+
+    /// Sets the [`SnapshotMode`] controlling off-screen and clipped node pruning.
+    #[must_use]
+    pub fn with_mode(mut self, mode: SnapshotMode) -> Self {
+        self.config.mode = mode;
         self
     }
 
@@ -308,12 +337,19 @@ fn should_prune(raw: &RawNodeInput, role: SemanticRole, config: &SnapshotBuilder
     }
 
     if config.prune_clipped {
-        if raw.clipped {
-            return true;
-        }
-        if let (Some(vp), Some(bbox)) = (config.viewport, raw.bbox) {
-            if !bbox.is_zero_size() && !vp.intersects(&bbox) {
+        let exempt_from_clip = match config.mode {
+            SnapshotMode::Visible => false,
+            SnapshotMode::Interactive => role.is_interactive(),
+            SnapshotMode::Full => true,
+        };
+        if !exempt_from_clip {
+            if raw.clipped {
                 return true;
+            }
+            if let (Some(vp), Some(bbox)) = (config.viewport, raw.bbox) {
+                if !bbox.is_zero_size() && !vp.intersects(&bbox) {
+                    return true;
+                }
             }
         }
     }
@@ -348,7 +384,8 @@ fn should_prune(raw: &RawNodeInput, role: SemanticRole, config: &SnapshotBuilder
         return true;
     }
 
-    if !config.include_non_interactive
+    if config.mode != SnapshotMode::Full
+        && !config.include_non_interactive
         && !role.is_interactive()
         && !role.is_heading()
         && !role.is_landmark()

@@ -2,8 +2,54 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
+
+use crate::error::DomError;
+
+/// Controls how aggressively nodes are pruned for viewport visibility and clipping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SnapshotMode {
+    /// Default compact mode: prunes clipped and off-screen nodes.
+    #[default]
+    Visible,
+    /// Keeps interactive elements even when off-screen or clipped (e.g. scroll containers).
+    Interactive,
+    /// Keeps broader DOM/non-interactive context including off-screen and clipped nodes.
+    Full,
+}
+
+impl SnapshotMode {
+    /// Returns the lowercase string representation of this mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Visible => "visible",
+            Self::Interactive => "interactive",
+            Self::Full => "full",
+        }
+    }
+}
+
+impl fmt::Display for SnapshotMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SnapshotMode {
+    type Err = DomError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "visible" => Ok(Self::Visible),
+            "interactive" => Ok(Self::Interactive),
+            "full" => Ok(Self::Full),
+            _ => Err(DomError::InvalidSnapshotMode(s.to_string())),
+        }
+    }
+}
 
 /// Identifier for a browser frame (CDP `FrameId`).
 pub type FrameId = String;
