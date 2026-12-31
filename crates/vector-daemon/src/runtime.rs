@@ -416,6 +416,44 @@ impl NavTracker {
     }
 }
 
+/// Maximum duration (in milliseconds) that [`animation_wait_js`] and
+/// [`LiveBrowser::wait_for_animations`] will wait for active CSS animations or
+/// transitions to finish before returning.
+const MAX_ANIMATION_WAIT_MS: u64 = 10_000;
+
+/// Builds a JavaScript expression that awaits all active, finite CSS animations
+/// and transitions in the document (raced against a `setTimeout` fallback of
+/// `max_ms`, capped at `10_000` ms).
+///
+/// Infinite animations (such as loading spinners with `iterations === Infinity`
+/// or non-finite end times) are filtered out so the returned promise never hangs.
+pub fn animation_wait_js(max_ms: u64) -> String {
+    let capped_ms = max_ms.min(MAX_ANIMATION_WAIT_MS);
+    format!(
+        r"(async () => {{
+  if (typeof document === 'undefined' || typeof document.getAnimations !== 'function') {{
+    return;
+  }}
+  const animations = document.getAnimations({{ subtree: true }}).filter((anim) => {{
+    if (!anim || anim.playState !== 'running') return false;
+    const timing = anim.effect && typeof anim.effect.getComputedTiming === 'function'
+      ? anim.effect.getComputedTiming()
+      : null;
+    if (!timing) return false;
+    return timing.iterations !== Infinity && Number.isFinite(timing.endTime);
+  }});
+  if (animations.length === 0) return;
+  const allFinished = Promise.allSettled(animations.map((a) => a.finished));
+  let timer;
+  const timeout = new Promise((resolve) => {{
+    timer = setTimeout(resolve, {capped_ms});
+  }});
+  await Promise.race([allFinished, timeout]);
+  clearTimeout(timer);
+}})()"
+    )
+}
+
 /// Live headless/headful Chromium session controlled directly over CDP.
 #[derive(Debug)]
 pub struct LiveBrowser {
@@ -1299,6 +1337,23 @@ impl LiveBrowser {
         }
     }
 
+    /// Waits for active finite CSS animations and transitions to finish, up to `max_ms`
+    /// (capped at `10_000` ms). Returns `Ok(())` immediately when `max_ms == 0`.
+    pub async fn wait_for_animations(&self, max_ms: u64) -> Result<(), RuntimeError> {
+        if max_ms == 0 {
+            return Ok(());
+        }
+        let expr = animation_wait_js(max_ms);
+        let mut params = runtime::EvaluateParams::new(expr);
+        params.await_promise = Some(true);
+        params.return_by_value = Some(true);
+        let res = runtime::evaluate(&self.client, &params, Some(&self.session_id)).await?;
+        if let Some(exc) = res.exception_details {
+            return Err(RuntimeError::JavaScript(exc.text));
+        }
+        Ok(())
+    }
+
     /// Evaluates a JS expression and returns its string value.
     pub async fn eval_string(&self, expression: &str) -> Result<String, RuntimeError> {
         let mut params = runtime::EvaluateParams::new(expression);
@@ -1717,5 +1772,57 @@ mod tests {
             Some("@e5")
         );
         assert_eq!(validate_ref_snapshot("@e5", None).ok(), Some("@e5"));
+    }
+
+    #[test]
+    fn animation_wait_js_uses_get_animations_and_filters_infinite() {
+        let js = animation_wait_js(350);
+        assert!(
+            js.contains("document.getAnimations({ subtree: true })"),
+            "missing getAnimations({{ subtree: true }}): {js}"
+        );
+        assert!(
+            js.contains("playState !== 'running'"),
+            "missing running-state filter: {js}"
+        );
+        assert!(
+            js.contains("timing.iterations !== Infinity"),
+            "missing infinite iterations filter: {js}"
+        );
+        assert!(
+            js.contains("Number.isFinite(timing.endTime)"),
+            "missing finite endTime check: {js}"
+        );
+        assert!(
+            js.contains("Promise.allSettled"),
+            "should settle all animations without rejecting: {js}"
+        );
+        assert!(
+            js.contains("Promise.race"),
+            "should race animations against timeout: {js}"
+        );
+        assert!(
+            js.contains("setTimeout(resolve, 350)"),
+            "missing expected timeout fallback: {js}"
+        );
+    }
+
+    #[test]
+    fn animation_wait_js_caps_timeout_at_max_ms() {
+        let capped = animation_wait_js(60_000);
+        assert!(
+            capped.contains("setTimeout(resolve, 10000)"),
+            "expected timeout capped at 10000ms: {capped}"
+        );
+        assert!(
+            !capped.contains("60000"),
+            "uncapped timeout should not appear: {capped}"
+        );
+
+        let zero = animation_wait_js(0);
+        assert!(
+            zero.contains("setTimeout(resolve, 0)"),
+            "expected 0ms timeout preserved: {zero}"
+        );
     }
 }
