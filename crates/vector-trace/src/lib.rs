@@ -12,7 +12,8 @@ pub use io::{
     write_trace_jsonl, write_trace_jsonl_async, AsyncTraceWriter, TraceWriter,
 };
 pub use redact::{
-    env_var_for_field, is_sensitive_field, redact_step_secrets, redact_trace_secrets,
+    env_var_for_field, is_sensitive_field, redact_step_secrets, redact_step_secrets_with_options,
+    redact_text_secrets, redact_trace_secrets, redact_trace_secrets_with_options, RedactionOptions,
 };
 pub use replay::{verify_replay_plan, ReplayReport, ReplayStepOutcome, ReplayStepStatus};
 pub use schema::{
