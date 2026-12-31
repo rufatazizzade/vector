@@ -15,7 +15,7 @@ pub use format::{estimate_tokens, format_node, format_snapshot};
 pub use locator::{escape_ts_string, synthesize_locators, PlaywrightLocator};
 pub use model::{
     BoundingBox, ElementRef, FrameId, NodeState, NodeTarget, SemanticNode, SemanticRole,
-    SemanticSnapshot,
+    SemanticSnapshot, SnapshotMode,
 };
 
 #[cfg(test)]
@@ -293,5 +293,147 @@ mod tests {
             let decoded: Result<SemanticSnapshot, _> = serde_json::from_str(&json_str);
             assert_eq!(decoded.ok(), Some(snap));
         }
+    }
+
+    #[test]
+    fn snapshot_mode_parse_display_and_serde_roundtrip() {
+        assert_eq!(SnapshotMode::default(), SnapshotMode::Visible);
+
+        for (raw, expected) in [
+            ("visible", SnapshotMode::Visible),
+            ("interactive", SnapshotMode::Interactive),
+            ("full", SnapshotMode::Full),
+            ("INTERACTIVE", SnapshotMode::Interactive),
+            ("  Full  ", SnapshotMode::Full),
+        ] {
+            let parsed: Result<SnapshotMode, _> = raw.parse();
+            assert_eq!(parsed, Ok(expected));
+        }
+
+        let invalid: Result<SnapshotMode, _> = "bogus".parse();
+        assert!(matches!(invalid, Err(DomError::InvalidSnapshotMode(_))));
+
+        for (mode, expected_json) in [
+            (SnapshotMode::Visible, "\"visible\""),
+            (SnapshotMode::Interactive, "\"interactive\""),
+            (SnapshotMode::Full, "\"full\""),
+        ] {
+            assert_eq!(mode.to_string(), mode.as_str());
+            let json = serde_json::to_string(&mode);
+            assert_eq!(json.as_deref().ok(), Some(expected_json));
+            if let Ok(json_str) = json {
+                let decoded: Result<SnapshotMode, _> = serde_json::from_str(&json_str);
+                assert_eq!(decoded.ok(), Some(mode));
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_modes_handle_offscreen_button_and_context() {
+        let viewport = BoundingBox::new(0.0, 0.0, 1280.0, 720.0);
+        let build_with_mode = |mode: SnapshotMode| {
+            let mut b = SnapshotBuilder::new("https://example.com", "Long Page", "frame-1")
+                .with_viewport(viewport)
+                .with_mode(mode);
+
+            // In-viewport interactive button
+            b.push_node(raw_node(1, "button", "Top Action"));
+
+            // Off-screen button below the fold (y > viewport height)
+            let mut below_fold_btn = raw_node(2, "button", "Save Footer");
+            below_fold_btn.bbox = Some(BoundingBox::new(20.0, 1400.0, 140.0, 40.0));
+            b.push_node(below_fold_btn);
+
+            // Off-screen non-interactive heading/paragraph below the fold
+            let mut below_fold_heading = raw_node(3, "heading", "Footer Details");
+            below_fold_heading.bbox = Some(BoundingBox::new(20.0, 1320.0, 300.0, 32.0));
+            b.push_node(below_fold_heading);
+
+            // Still invisible (display:none / aria-hidden) must be pruned in all modes
+            let mut hidden_btn = raw_node(4, "button", "Hidden Footer");
+            hidden_btn.bbox = Some(BoundingBox::new(20.0, 1500.0, 100.0, 40.0));
+            hidden_btn.visible = false;
+            b.push_node(hidden_btn);
+
+            b.build()
+        };
+
+        let visible = build_with_mode(SnapshotMode::Visible);
+        assert_eq!(
+            visible
+                .nodes
+                .iter()
+                .map(|n| n.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Top Action"]
+        );
+
+        let interactive = build_with_mode(SnapshotMode::Interactive);
+        assert_eq!(
+            interactive
+                .nodes
+                .iter()
+                .map(|n| n.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Top Action", "Save Footer"]
+        );
+
+        let full = build_with_mode(SnapshotMode::Full);
+        assert_eq!(
+            full.nodes
+                .iter()
+                .map(|n| n.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Top Action", "Save Footer", "Footer Details"]
+        );
+    }
+
+    #[test]
+    fn interactive_mode_preserves_clipped_scroll_container_controls() {
+        let viewport = BoundingBox::new(0.0, 0.0, 1280.0, 720.0);
+        let build_with_mode = |mode: SnapshotMode| {
+            let mut b = SnapshotBuilder::new("https://example.com", "Scroll Panel", "frame-1")
+                .with_viewport(viewport)
+                .with_mode(mode);
+
+            // Interactive button clipped inside a nested scroll container
+            let mut clipped_btn = raw_node(1, "button", "Apply Filter");
+            clipped_btn.clipped = true;
+            b.push_node(clipped_btn);
+
+            // Interactive combobox/select clipped inside a nested scroll container
+            let mut clipped_select = raw_node(2, "combobox", "Sort Order");
+            clipped_select.clipped = true;
+            b.push_node(clipped_select);
+
+            // Non-interactive paragraph clipped inside the same scroll container
+            let mut clipped_text = raw_node(3, "paragraph", "Scroll to read more");
+            clipped_text.clipped = true;
+            b.push_node(clipped_text);
+
+            b.build()
+        };
+
+        let visible = build_with_mode(SnapshotMode::Visible);
+        assert!(visible.is_empty());
+
+        let interactive = build_with_mode(SnapshotMode::Interactive);
+        assert_eq!(
+            interactive
+                .nodes
+                .iter()
+                .map(|n| n.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Apply Filter", "Sort Order"]
+        );
+
+        let full = build_with_mode(SnapshotMode::Full);
+        assert_eq!(
+            full.nodes
+                .iter()
+                .map(|n| n.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Apply Filter", "Sort Order", "Scroll to read more"]
+        );
     }
 }
