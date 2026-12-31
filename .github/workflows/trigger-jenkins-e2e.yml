@@ -25,6 +25,7 @@ jobs:
   trigger:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Connect to Tailscale
         if: env.TS_OAUTH_CLIENT_ID != '' && env.TS_OAUTH_SECRET != ''
@@ -63,7 +64,74 @@ jobs:
           fi
 
           echo "Triggering Jenkins vector-e2e (MODE=${MODE}, REF=${REF})"
-          curl -fsS -X POST -u "${JENKINS_USER}:${JENKINS_TOKEN}" \
-            "${JENKINS_URL%/}/job/vector-e2e/buildWithParameters" \
+          BASE_URL="${JENKINS_URL%/}"
+          HEADERS="$(mktemp)"
+          curl -fsS -D "${HEADERS}" -o /dev/null -X POST -u "${JENKINS_USER}:${JENKINS_TOKEN}" \
+            "${BASE_URL}/job/vector-e2e/buildWithParameters" \
             --data-urlencode "MODE=${MODE}" \
             --data-urlencode "REF=${REF}"
+
+          QUEUE_URL="$(awk 'tolower($1) == "location:" { sub(/\r$/, "", $2); print $2 }' "${HEADERS}" | tail -n 1)"
+          rm -f "${HEADERS}"
+          if [ -z "${QUEUE_URL}" ]; then
+            echo "::warning::Jenkins did not return a Location queue header; cannot poll status."
+            exit 0
+          fi
+          echo "Queued at: ${QUEUE_URL}"
+
+          BUILD_NUM=""
+          for _ in $(seq 1 60); do
+            QJSON="$(curl -fsS -u "${JENKINS_USER}:${JENKINS_TOKEN}" "${QUEUE_URL%/}/api/json")"
+            BUILD_NUM="$(printf '%s' "${QJSON}" | jq -r '.executable.number // empty')"
+            CANCELLED="$(printf '%s' "${QJSON}" | jq -r '.cancelled // false')"
+            if [ "${CANCELLED}" = "true" ]; then
+              echo "::error::Jenkins queue item was cancelled."
+              exit 1
+            fi
+            if [ -n "${BUILD_NUM}" ]; then
+              break
+            fi
+            sleep 3
+          done
+          if [ -z "${BUILD_NUM}" ]; then
+            echo "::error::Timed out waiting for Jenkins to assign a build number."
+            exit 1
+          fi
+
+          BUILD_URL="${BASE_URL}/job/vector-e2e/${BUILD_NUM}/"
+          echo "Jenkins build started: ${BUILD_URL}"
+
+          RESULT=""
+          for _ in $(seq 1 160); do
+            BJSON="$(curl -fsS -u "${JENKINS_USER}:${JENKINS_TOKEN}" "${BUILD_URL}api/json?tree=building,result,duration")"
+            BUILDING="$(printf '%s' "${BJSON}" | jq -r '.building')"
+            if [ "${BUILDING}" = "false" ]; then
+              RESULT="$(printf '%s' "${BJSON}" | jq -r '.result // "UNKNOWN"')"
+              DURATION_MS="$(printf '%s' "${BJSON}" | jq -r '.duration // 0')"
+              DURATION_S=$((DURATION_MS / 1000))
+              break
+            fi
+            sleep 5
+          done
+
+          if [ -z "${RESULT}" ]; then
+            echo "::error::Timed out waiting for Jenkins build #${BUILD_NUM} to complete."
+            exit 1
+          fi
+
+          {
+            echo "### Jenkins \`vector-e2e\` Result"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Build | [#${BUILD_NUM}](${BUILD_URL}) |"
+            echo "| Mode / Ref | \`${MODE}\` / \`${REF}\` |"
+            echo "| Result | **${RESULT}** |"
+            echo "| Duration | ${DURATION_S}s |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          echo "Jenkins build #${BUILD_NUM} finished with result: ${RESULT} (${DURATION_S}s)"
+          if [ "${RESULT}" != "SUCCESS" ]; then
+            echo "::error::Jenkins vector-e2e build #${BUILD_NUM} finished with ${RESULT}"
+            exit 1
+          fi
