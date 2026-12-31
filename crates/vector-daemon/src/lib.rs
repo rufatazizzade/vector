@@ -10,8 +10,8 @@ pub mod ui;
 
 pub use client::DaemonClient;
 pub use protocol::{
-    resolve_tcp_addr, DaemonCommand, DaemonRequest, DaemonResponse, DEFAULT_SOCKET_PATH,
-    DEFAULT_TCP_ADDR,
+    default_socket_path, resolve_default_socket_path, resolve_tcp_addr, DaemonCommand,
+    DaemonRequest, DaemonResponse, DEFAULT_SOCKET_PATH, DEFAULT_TCP_ADDR,
 };
 pub use runtime::{CdpActionBackend, LiveBrowser, RuntimeError};
 pub use screencast::{

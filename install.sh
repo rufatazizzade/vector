@@ -21,7 +21,14 @@ else
   URL="https://github.com/${REPO}/releases/download/${VERSION}/${ARTIFACT}.tar.gz"
 fi
 
-INSTALL_DIR="${VECTOR_INSTALL_DIR:-/usr/local/bin}"
+if [ -n "${VECTOR_INSTALL_DIR:-}" ]; then
+  INSTALL_DIR="${VECTOR_INSTALL_DIR}"
+elif [ -d "/usr/local/bin" ] && [ -w "/usr/local/bin" ]; then
+  INSTALL_DIR="/usr/local/bin"
+else
+  INSTALL_DIR="${HOME}/.local/bin"
+fi
+
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
@@ -29,7 +36,15 @@ echo "Downloading ${URL}..."
 curl -fsSL "${URL}" -o "${TMP_DIR}/${ARTIFACT}.tar.gz"
 tar -xzf "${TMP_DIR}/${ARTIFACT}.tar.gz" -C "${TMP_DIR}"
 chmod +x "${TMP_DIR}/${ARTIFACT}"
+mkdir -p "${INSTALL_DIR}"
 mv "${TMP_DIR}/${ARTIFACT}" "${INSTALL_DIR}/vector"
 
 echo "Installed vector to ${INSTALL_DIR}/vector"
+case ":${PATH:-}:" in
+  *:"${INSTALL_DIR}":*) ;;
+  *)
+    echo "Note: ${INSTALL_DIR} is not on your PATH. Add it to your shell profile, e.g.:"
+    echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+    ;;
+esac
 "${INSTALL_DIR}/vector" --version || true
