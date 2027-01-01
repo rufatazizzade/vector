@@ -16,24 +16,49 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             artifact: vector-macos-arm64
+            archive: vector-macos-arm64.tar.gz
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact: vector-linux-x64
+            archive: vector-linux-x64.tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: vector-windows-x64
+            archive: vector-windows-x64.zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Verify tag matches Cargo.toml version
+        shell: bash
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          BASE_VER="${TAG_VER%%-*}"
+          CARGO_VER="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+          echo "Tag version: ${GITHUB_REF_NAME} (base: ${BASE_VER}), Cargo.toml: ${CARGO_VER}"
+          if [ "${BASE_VER}" != "${CARGO_VER}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml workspace version ${CARGO_VER}"
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
         run: cargo build --release -p vector-cli --target ${{ matrix.target }}
-      - name: Package binary
+      - name: Package binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
           cp target/${{ matrix.target }}/release/vector ${{ matrix.artifact }}
-          tar -czf ${{ matrix.artifact }}.tar.gz ${{ matrix.artifact }}
+          tar -czf ${{ matrix.archive }} ${{ matrix.artifact }}
+      - name: Package binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Copy-Item "target/${{ matrix.target }}/release/vector.exe" "${{ matrix.artifact }}.exe"
+          Compress-Archive -Path "${{ matrix.artifact }}.exe" -DestinationPath "${{ matrix.archive }}" -Force
       - name: Upload to release
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ matrix.artifact }}.tar.gz
+          files: ${{ matrix.archive }}
           prerelease: ${{ contains(github.ref_name, '-') }}

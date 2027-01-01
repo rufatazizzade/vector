@@ -11,6 +11,6 @@ pub use protocol::{
     FrameId, SessionId, TargetId,
 };
 pub use transport::{
-    CdpClient, CdpClientConfig, DEFAULT_COMMAND_TIMEOUT, DEFAULT_EVENT_CHANNEL_CAPACITY,
-    DEFAULT_OUTBOUND_QUEUE_CAPACITY,
+    is_critical_event, recv_event_with_lag, CdpClient, CdpClientConfig, CdpEventStream,
+    DEFAULT_COMMAND_TIMEOUT, DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_OUTBOUND_QUEUE_CAPACITY,
 };

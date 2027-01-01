@@ -131,6 +131,9 @@ enum Commands {
         /// Automatically apply verified replacements to spec files on disk.
         #[arg(long)]
         apply: bool,
+        /// Allow `--apply` to overwrite spec files even when candidate matches are ambiguous.
+        #[arg(long)]
+        allow_ambiguous: bool,
         /// Source spec file path (for unified diff header).
         #[arg(long, default_value = "test.spec.ts")]
         file: String,
@@ -353,6 +356,7 @@ async fn main() -> Result<()> {
             from_log,
             from_json,
             apply,
+            allow_ambiguous,
             file,
             line,
             role,
@@ -369,6 +373,7 @@ async fn main() -> Result<()> {
                 from_log,
                 from_json,
                 apply,
+                allow_ambiguous,
                 file,
                 line,
                 role,

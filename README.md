@@ -30,6 +30,14 @@ Measured via [`vector-bench`](https://github.com/rufatazizzade/vector-bench) on 
 
 *(Controller RSS excludes Chromium child processes; Full Tree RSS sums controller + all Chromium children. `vector` uses 25–43% fewer tokens than `playwright-mcp` on all 6 sites.)*
 
+## Browser Compatibility Matrix
+
+| Engine | Binary Discovery | Full Automation (CDP) | Platform CI |
+| --- | --- | --- | --- |
+| **Chromium** (Chrome, Chromium, Edge, Brave) | System + per-user paths + `PATH` | **Yes** | Linux, macOS, Windows |
+| **Firefox** (Gecko) | System + per-user paths + `PATH` | Discovery-only | Planned |
+| **WebKit** (Safari, MiniBrowser) | System + per-user paths + `PATH` | Discovery-only | Planned |
+
 ## Workspace Layout
 
 | Crate | Purpose |

@@ -1,5 +1,7 @@
 //! Line-delimited JSON protocol types for communicating with the Vector daemon.
 
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -9,6 +11,51 @@ fn default_wait_timeout_ms() -> u64 {
 
 /// Default Unix domain socket path for the Vector daemon.
 pub const DEFAULT_SOCKET_PATH: &str = "/tmp/vector-daemon.sock";
+
+/// Resolve the default daemon socket path from runtime environment inputs.
+///
+/// Precedence:
+/// 1. `xdg_runtime_dir/vector/daemon.sock` when `xdg_runtime_dir` is set and non-empty.
+/// 2. `temp_dir/vector-<user_id>/daemon.sock` when `user_id` is set and non-empty.
+/// 3. `temp_dir/vector-daemon.sock` as a final fallback.
+pub fn resolve_default_socket_path(
+    xdg_runtime_dir: Option<&Path>,
+    user_id: Option<&str>,
+    temp_dir: &Path,
+) -> PathBuf {
+    if let Some(dir) = xdg_runtime_dir.filter(|d| !d.as_os_str().is_empty()) {
+        return dir.join("vector").join("daemon.sock");
+    }
+
+    if let Some(uid) = user_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return temp_dir.join(format!("vector-{uid}")).join("daemon.sock");
+    }
+
+    temp_dir.join("vector-daemon.sock")
+}
+
+/// Resolve the per-user default Unix domain socket path for the Vector daemon.
+///
+/// Uses `$XDG_RUNTIME_DIR/vector/daemon.sock` when available, otherwise scopes
+/// the socket under `<temp_dir>/vector-<user>/daemon.sock` using `$UID`,
+/// `$USER`, `$LOGNAME`, or `$USERNAME`, and falls back to
+/// `<temp_dir>/vector-daemon.sock` if none are set.
+pub fn default_socket_path() -> PathBuf {
+    let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let user_id = ["UID", "USER", "LOGNAME", "USERNAME"]
+        .into_iter()
+        .find_map(|key| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        });
+    let temp_dir = std::env::temp_dir();
+
+    resolve_default_socket_path(xdg_runtime_dir.as_deref(), user_id.as_deref(), &temp_dir)
+}
 
 /// Default loopback TCP address used by the Vector daemon on non-Unix platforms (e.g. Windows).
 pub const DEFAULT_TCP_ADDR: &str = "127.0.0.1:4174";
@@ -312,6 +359,44 @@ mod tests {
     fn default_socket_path_is_non_empty() {
         assert!(!DEFAULT_SOCKET_PATH.is_empty());
         assert!(DEFAULT_SOCKET_PATH.ends_with(".sock"));
+        let resolved = default_socket_path();
+        assert!(resolved.ends_with("daemon.sock") || resolved.ends_with("vector-daemon.sock"));
+    }
+
+    #[test]
+    fn resolve_default_socket_path_prefers_xdg_runtime_dir() {
+        let path = resolve_default_socket_path(
+            Some(Path::new("/run/user/1000")),
+            Some("alice"),
+            Path::new("/tmp"),
+        );
+        assert_eq!(path, PathBuf::from("/run/user/1000/vector/daemon.sock"));
+    }
+
+    #[test]
+    fn resolve_default_socket_path_uses_user_scoped_temp_dir() {
+        let path = resolve_default_socket_path(None, Some("1000"), Path::new("/tmp"));
+        assert_eq!(path, PathBuf::from("/tmp/vector-1000/daemon.sock"));
+
+        let empty_xdg = resolve_default_socket_path(
+            Some(Path::new("")),
+            Some("  alice  "),
+            Path::new("/var/tmp"),
+        );
+        assert_eq!(
+            empty_xdg,
+            PathBuf::from("/var/tmp/vector-alice/daemon.sock")
+        );
+    }
+
+    #[test]
+    fn resolve_default_socket_path_falls_back_to_temp_dir() {
+        let path = resolve_default_socket_path(None, None, Path::new("/tmp"));
+        assert_eq!(path, PathBuf::from("/tmp/vector-daemon.sock"));
+
+        let blank_inputs =
+            resolve_default_socket_path(Some(Path::new("")), Some("   "), Path::new("/var/tmp"));
+        assert_eq!(blank_inputs, PathBuf::from("/var/tmp/vector-daemon.sock"));
     }
 
     #[test]

@@ -9,6 +9,10 @@ pub enum DomError {
     #[error("invalid element reference: {0}")]
     InvalidNodeRef(String),
 
+    /// A snapshot mode string did not match `visible`, `interactive`, or `full`.
+    #[error("invalid snapshot mode: {0} (expected visible, interactive, or full)")]
+    InvalidSnapshotMode(String),
+
     /// An element reference could not be found in the snapshot.
     #[error("element reference not found in snapshot: {0}")]
     UnknownRef(String),

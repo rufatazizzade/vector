@@ -39,6 +39,12 @@ Published benchmark numbers come from deterministic local fixtures in [`rufatazi
 
 Direct pushes to `main` are protected — all changes go through pull requests and review.
 
+## Release Versioning
+
+1. Bump `version` once under `[workspace.package]` in `Cargo.toml` (and run `cargo check --workspace` to update `Cargo.lock`).
+2. Update release-tag examples in `action.yml`, `audit/action.yml`, `plugins/vector/.claude-plugin/plugin.json`, and `README.md` as needed.
+3. Push a matching `vX.Y.Z` (or `vX.Y.Z-beta.N` prerelease) tag — `.github/workflows/release.yml` validates that the tag's base version matches `Cargo.toml` before building.
+
 ## Code of Conduct
 
 By participating in this project, you agree to abide by the [Code of Conduct](CODE_OF_CONDUCT.md).

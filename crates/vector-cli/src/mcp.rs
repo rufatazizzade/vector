@@ -758,12 +758,54 @@ pub fn normalize_snapshot_line(line: &str) -> String {
     }
 }
 
+/// Filter out redundant child `text "<value>"` lines nested strictly deeper
+/// than a preceding `textbox` or `searchbox` line whose normalized text already
+/// contains the quoted value. Chromium exposes these inline text AX nodes after
+/// `fill`, creating noisy extra lines in snapshot diffs.
+pub fn filter_redundant_input_text_children(text: &str) -> Vec<&str> {
+    let mut result = Vec::new();
+    let mut active_input: Option<(usize, String)> = None;
+
+    for line in text.lines() {
+        let norm = normalize_snapshot_line(line);
+        let trimmed = norm.trim_start();
+        let indent = norm.len() - trimmed.len();
+
+        if let Some((parent_indent, parent_rest)) = &active_input {
+            if indent > *parent_indent {
+                if let Some(value) = trimmed.strip_prefix("text ") {
+                    let value = value.trim();
+                    if value.starts_with('"')
+                        && value.ends_with('"')
+                        && value.len() > 2
+                        && parent_rest.contains(value)
+                    {
+                        continue;
+                    }
+                }
+            } else {
+                active_input = None;
+            }
+        }
+
+        let role = trimmed.split_whitespace().next().unwrap_or("");
+        if matches!(role, "textbox" | "searchbox") {
+            active_input = Some((indent, trimmed.to_string()));
+        }
+
+        result.push(line);
+    }
+
+    result
+}
+
 /// Produce a compact structural diff between two rendered snapshots.
 ///
 /// Leading `@eN` / `[eN]` refs are normalized during comparison so simple ref
 /// renumbering does not emit full-page diffs. Actual current refs are preserved
-/// in emitted lines. If the `URL:` header changed, returns `next` in full so
-/// callers always get complete context after navigation.
+/// in emitted lines. Redundant child `text "<value>"` lines mirroring a parent
+/// `textbox` / `searchbox` value are suppressed. If the `URL:` header changed,
+/// returns `next` in full so callers always get complete context after navigation.
 pub fn compute_snapshot_diff(prev: &str, next: &str) -> String {
     let prev_url = prev.lines().find(|l| l.starts_with("URL:"));
     let next_url = next.lines().find(|l| l.starts_with("URL:"));
@@ -771,9 +813,12 @@ pub fn compute_snapshot_diff(prev: &str, next: &str) -> String {
         return next.to_string();
     }
 
+    let prev_lines = filter_redundant_input_text_children(prev);
+    let next_lines = filter_redundant_input_text_children(next);
+
     let mut prev_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
-    for line in prev.lines() {
+    for line in &prev_lines {
         *prev_counts
             .entry(normalize_snapshot_line(line))
             .or_insert(0) += 1;
@@ -781,7 +826,7 @@ pub fn compute_snapshot_diff(prev: &str, next: &str) -> String {
 
     let mut next_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
-    for line in next.lines() {
+    for line in &next_lines {
         *next_counts
             .entry(normalize_snapshot_line(line))
             .or_insert(0) += 1;
@@ -789,7 +834,7 @@ pub fn compute_snapshot_diff(prev: &str, next: &str) -> String {
 
     let mut remaining_next = next_counts;
     let mut lines = Vec::new();
-    for line in prev.lines() {
+    for line in &prev_lines {
         let norm = normalize_snapshot_line(line);
         if let Some(count) = remaining_next.get_mut(&norm) {
             if *count > 0 {
@@ -801,7 +846,7 @@ pub fn compute_snapshot_diff(prev: &str, next: &str) -> String {
     }
 
     let mut remaining_prev = prev_counts;
-    for line in next.lines() {
+    for line in &next_lines {
         let norm = normalize_snapshot_line(line);
         if let Some(count) = remaining_prev.get_mut(&norm) {
             if *count > 0 {
@@ -1420,6 +1465,58 @@ Title: App
         assert_eq!(
             compute_snapshot_diff(prev, changed),
             "-   @e11 button \"Save\"\n-   @e12 text \"Idle\"\n+   @e12 button \"Save\" [disabled]"
+        );
+    }
+
+    #[test]
+    fn snapshot_diff_suppresses_redundant_inline_input_text_children() {
+        let prev = "\
+URL: https://en.wikipedia.org/wiki/Main_Page
+Title: Wikipedia, the free encyclopedia
+  [e1] searchbox \"Search Wikipedia\"
+  [e2] button \"Search\"";
+        let next = "\
+URL: https://en.wikipedia.org/wiki/Main_Page
+Title: Wikipedia, the free encyclopedia
+  [e1] searchbox \"Search Wikipedia\" value=\"Rust\"
+    [e3] text \"Rust\"
+  [e2] button \"Search\"";
+
+        assert_eq!(
+            compute_snapshot_diff(prev, next),
+            "-   [e1] searchbox \"Search Wikipedia\"\n+   [e1] searchbox \"Search Wikipedia\" value=\"Rust\""
+        );
+    }
+
+    #[test]
+    fn snapshot_diff_preserves_non_redundant_and_sibling_text_lines() {
+        let prev = "\
+URL: http://localhost/search
+Title: Search
+  [e1] textbox \"Query\"
+  [e2] button \"Go\"";
+        let next_diff_child = "\
+URL: http://localhost/search
+Title: Search
+  [e1] textbox \"Query\" value=\"Rust\"
+    [e3] text \"Rust programming\"
+  [e2] button \"Go\"";
+
+        assert_eq!(
+            compute_snapshot_diff(prev, next_diff_child),
+            "-   [e1] textbox \"Query\"\n+   [e1] textbox \"Query\" value=\"Rust\"\n+     [e3] text \"Rust programming\""
+        );
+
+        let next_sibling = "\
+URL: http://localhost/search
+Title: Search
+  [e1] searchbox \"Search\" value=\"Rust\"
+  [e3] text \"Rust\"
+  [e2] button \"Go\"";
+
+        assert_eq!(
+            compute_snapshot_diff(prev, next_sibling),
+            "-   [e1] textbox \"Query\"\n+   [e1] searchbox \"Search\" value=\"Rust\"\n+   [e3] text \"Rust\""
         );
     }
 

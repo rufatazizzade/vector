@@ -1,5 +1,6 @@
 //! Embedded paper-light Web UI and HTTP API for inspecting a running Vector daemon.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -11,10 +12,42 @@ use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
-use crate::protocol::{DaemonCommand, DaemonRequest, DaemonResponse};
+use crate::protocol::{default_socket_path, DaemonCommand, DaemonRequest, DaemonResponse};
 use crate::server::{handle_request, handle_request_async, DaemonError, DaemonState};
 
 type SharedState = Arc<Mutex<DaemonState>>;
+
+/// Resolve the per-user default directory for Web UI trace and compiled spec files.
+pub fn default_ui_session_dir() -> PathBuf {
+    default_socket_path()
+        .parent()
+        .map_or_else(std::env::temp_dir, Path::to_path_buf)
+}
+
+/// Default per-user trace file path used by the Web UI when the request omits `path`.
+pub fn default_ui_trace_path() -> PathBuf {
+    default_ui_session_dir().join("vector-ui-session.jsonl")
+}
+
+/// Default per-user compiled spec file path used by the Web UI when the request omits `out`.
+pub fn default_ui_spec_path() -> PathBuf {
+    default_ui_session_dir().join("vector-ui-session.spec.ts")
+}
+
+fn resolve_non_empty_or_default(value: Option<String>, fallback: PathBuf) -> String {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_string_lossy().into_owned())
+}
+
+fn ensure_parent_dir(path: &str) {
+    if let Some(parent) = Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct OpenPayload {
@@ -34,13 +67,16 @@ struct FillPayload {
 
 #[derive(Debug, Deserialize)]
 struct TracePayload {
-    path: String,
+    #[serde(default)]
+    path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct CompilePayload {
-    trace: String,
-    out: String,
+    #[serde(default)]
+    trace: Option<String>,
+    #[serde(default)]
+    out: Option<String>,
 }
 
 /// Build the Axum [`Router`] serving the embedded Vector Web UI and JSON API endpoints.
@@ -152,10 +188,12 @@ async fn api_trace(
     State(state): State<SharedState>,
     Json(payload): Json<TracePayload>,
 ) -> Json<DaemonResponse> {
+    let path = resolve_non_empty_or_default(payload.path, default_ui_trace_path());
+    ensure_parent_dir(&path);
     let mut guard = state.lock().await;
     let response = handle_request_async(
         &mut guard,
-        DaemonRequest::new(DaemonCommand::Trace { path: payload.path }),
+        DaemonRequest::new(DaemonCommand::Trace { path }),
     )
     .await;
     Json(response)
@@ -165,13 +203,13 @@ async fn api_compile(
     State(state): State<SharedState>,
     Json(payload): Json<CompilePayload>,
 ) -> Json<DaemonResponse> {
+    let trace = resolve_non_empty_or_default(payload.trace, default_ui_trace_path());
+    let out = resolve_non_empty_or_default(payload.out, default_ui_spec_path());
+    ensure_parent_dir(&out);
     let mut guard = state.lock().await;
     let response = handle_request_async(
         &mut guard,
-        DaemonRequest::new(DaemonCommand::Compile {
-            trace: payload.trace,
-            out: payload.out,
-        }),
+        DaemonRequest::new(DaemonCommand::Compile { trace, out }),
     )
     .await;
     Json(response)
@@ -958,11 +996,12 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
         const res = await fetch('/api/trace', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: '/tmp/vector-ui-session.jsonl' }),
+          body: JSON.stringify({}),
         });
         const data = await res.json();
         if (data && data.ok) {
-          setNotice('Recording trace to /tmp/vector-ui-session.jsonl', false);
+          const tracePath = (data.result && data.result.trace) || 'default session trace';
+          setNotice('Recording trace to ' + tracePath, false);
           await refreshStatus();
         } else {
           setNotice((data && data.error) || 'Failed to start trace.', true);
@@ -976,11 +1015,12 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
         const res = await fetch('/api/compile', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ trace: '/tmp/vector-ui-session.jsonl', out: '/tmp/vector-ui-session.spec.ts' }),
+          body: JSON.stringify({}),
         });
         const data = await res.json();
         if (data && data.ok) {
-          setNotice('Compiled /tmp/vector-ui-session.spec.ts', false);
+          const outPath = (data.result && data.result.out) || 'default session spec';
+          setNotice('Compiled ' + outPath, false);
         } else {
           setNotice((data && data.error) || 'Compile failed (start trace first).', true);
         }
@@ -1125,6 +1165,59 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("button @e1 \"Continue\"")
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_trace_and_compile_use_per_user_defaults_when_omitted() -> Result<(), DaemonError> {
+        let state = Arc::new(Mutex::new(DaemonState::new()));
+        let addr = spawn_test_ui(state).await?;
+
+        let (trace_head, trace_body) =
+            send_http_request(addr, "POST", "/api/trace", Some("{}")).await?;
+        assert!(trace_head.contains("200 OK"));
+        let trace_json: serde_json::Value = serde_json::from_str(&trace_body)?;
+        assert_eq!(
+            trace_json.get("ok").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            trace_json
+                .get("result")
+                .and_then(|r| r.get("trace"))
+                .and_then(serde_json::Value::as_str),
+            Some(default_ui_trace_path().to_string_lossy().as_ref())
+        );
+
+        let (compile_head, compile_body) =
+            send_http_request(addr, "POST", "/api/compile", Some("{}")).await?;
+        assert!(compile_head.contains("200 OK"));
+        let compile_json: serde_json::Value = serde_json::from_str(&compile_body)?;
+        let err_msg = compile_json
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            !err_msg.contains("No such file"),
+            "compile should find the default per-user trace file, got error: {err_msg}"
+        );
+        assert_eq!(
+            resolve_non_empty_or_default(None, default_ui_spec_path()),
+            default_ui_spec_path().to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            resolve_non_empty_or_default(Some("   ".to_string()), default_ui_trace_path()),
+            default_ui_trace_path().to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            resolve_non_empty_or_default(
+                Some("/custom/trace.jsonl".to_string()),
+                default_ui_trace_path()
+            ),
+            "/custom/trace.jsonl"
+        );
+        let _ = std::fs::remove_file(default_ui_trace_path());
+        let _ = std::fs::remove_file(default_ui_spec_path());
         Ok(())
     }
 }

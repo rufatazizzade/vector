@@ -143,6 +143,38 @@ fn order_ax_nodes_dfs(nodes: &[accessibility::AxNode]) -> Vec<(usize, usize)> {
     ordered
 }
 
+/// Parses an element reference into `(optional_snapshot_id, ref_id)`.
+///
+/// Supports both plain refs (`"@e5"`, `"e5"`) and snapshot-scoped refs
+/// (`"snap_id:@e5"`).
+pub fn parse_scoped_ref(raw: &str) -> (Option<&str>, &str) {
+    match raw.split_once(':') {
+        Some((snap, rest)) if !snap.is_empty() && !rest.is_empty() => (Some(snap), rest),
+        _ => (None, raw),
+    }
+}
+
+/// Validates a scoped element ref's snapshot ID against the active snapshot ID.
+///
+/// Returns the inner element ref string when unscoped or when the snapshot ID matches.
+fn validate_ref_snapshot<'a>(
+    raw: &'a str,
+    current_snapshot_id: Option<&str>,
+) -> Result<&'a str, RuntimeError> {
+    let (supplied_id, inner_ref) = parse_scoped_ref(raw);
+    if let Some(supplied) = supplied_id {
+        let expected = current_snapshot_id.unwrap_or("<none>");
+        if current_snapshot_id != Some(supplied) {
+            return Err(RuntimeError::StaleSnapshotRef {
+                ref_id: inner_ref.to_string(),
+                supplied: supplied.to_string(),
+                expected: expected.to_string(),
+            });
+        }
+    }
+    Ok(inner_ref)
+}
+
 /// Errors produced by [`LiveBrowser`].
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -155,6 +187,16 @@ pub enum RuntimeError {
     /// Target element reference does not exist in the current snapshot.
     #[error("unknown or stale element ref '{0}'; refs are invalidated after navigation or reload — call vector_snapshot first")]
     UnknownRef(String),
+    /// Target element reference belongs to an older or missing snapshot.
+    #[error("stale element ref '{ref_id}' from snapshot '{supplied}' (current snapshot is '{expected}') — call vector_snapshot first")]
+    StaleSnapshotRef {
+        /// Inner element reference (e.g. `@e5`).
+        ref_id: String,
+        /// Snapshot ID supplied with the reference.
+        supplied: String,
+        /// Currently active snapshot ID, or `<none>` if no snapshot is active.
+        expected: String,
+    },
     /// Target element could not be resolved to a live DOM object.
     #[error("failed to resolve element ref '{0}': {1}")]
     ResolveFailed(String, String),
@@ -374,6 +416,44 @@ impl NavTracker {
     }
 }
 
+/// Maximum duration (in milliseconds) that [`animation_wait_js`] and
+/// [`LiveBrowser::wait_for_animations`] will wait for active CSS animations or
+/// transitions to finish before returning.
+const MAX_ANIMATION_WAIT_MS: u64 = 10_000;
+
+/// Builds a JavaScript expression that awaits all active, finite CSS animations
+/// and transitions in the document (raced against a `setTimeout` fallback of
+/// `max_ms`, capped at `10_000` ms).
+///
+/// Infinite animations (such as loading spinners with `iterations === Infinity`
+/// or non-finite end times) are filtered out so the returned promise never hangs.
+pub fn animation_wait_js(max_ms: u64) -> String {
+    let capped_ms = max_ms.min(MAX_ANIMATION_WAIT_MS);
+    format!(
+        r"(async () => {{
+  if (typeof document === 'undefined' || typeof document.getAnimations !== 'function') {{
+    return;
+  }}
+  const animations = document.getAnimations({{ subtree: true }}).filter((anim) => {{
+    if (!anim || anim.playState !== 'running') return false;
+    const timing = anim.effect && typeof anim.effect.getComputedTiming === 'function'
+      ? anim.effect.getComputedTiming()
+      : null;
+    if (!timing) return false;
+    return timing.iterations !== Infinity && Number.isFinite(timing.endTime);
+  }});
+  if (animations.length === 0) return;
+  const allFinished = Promise.allSettled(animations.map((a) => a.finished));
+  let timer;
+  const timeout = new Promise((resolve) => {{
+    timer = setTimeout(resolve, {capped_ms});
+  }});
+  await Promise.race([allFinished, timeout]);
+  clearTimeout(timer);
+}})()"
+    )
+}
+
 /// Live headless/headful Chromium session controlled directly over CDP.
 #[derive(Debug)]
 pub struct LiveBrowser {
@@ -383,6 +463,7 @@ pub struct LiveBrowser {
     session_id: SessionId,
     generation: u64,
     last_snapshot: Option<SemanticSnapshot>,
+    last_snapshot_id: Option<String>,
     telemetry: Arc<Mutex<TelemetryBuffer>>,
     telemetry_cursor: u64,
     nav_tracker: Arc<Mutex<NavTracker>>,
@@ -575,6 +656,7 @@ impl LiveBrowser {
             session_id,
             generation: 0,
             last_snapshot: None,
+            last_snapshot_id: None,
             telemetry,
             telemetry_cursor: 0,
             nav_tracker,
@@ -602,9 +684,22 @@ impl LiveBrowser {
         self.last_snapshot.as_ref()
     }
 
+    /// Returns the UUID of the most recently captured snapshot, if any.
+    pub fn snapshot_id(&self) -> Option<&str> {
+        self.last_snapshot_id.as_deref()
+    }
+
+    /// Returns the current snapshot generation counter.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Navigates the active page to `url` and waits briefly for document readiness.
     pub async fn navigate(&mut self, url: &str) -> Result<String, RuntimeError> {
         debug!(url = %url, "navigating page");
+        self.last_snapshot = None;
+        self.last_snapshot_id = None;
+        self.generation = self.generation.saturating_add(1);
         let res = page::navigate(
             &self.client,
             &page::NavigateParams::new(url),
@@ -654,6 +749,7 @@ impl LiveBrowser {
     /// stale element refs from before the reload cannot be reused.
     pub async fn reload(&mut self) -> Result<String, RuntimeError> {
         self.last_snapshot = None;
+        self.last_snapshot_id = None;
         self.generation = self.generation.saturating_add(1);
         let _ = self.eval_string("window.location.reload(); 'ok'").await?;
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -718,6 +814,7 @@ impl LiveBrowser {
     async fn snapshot_into_state(&mut self) -> Result<&SemanticSnapshot, RuntimeError> {
         // Release the previous snapshot's heap allocations before parsing the next one.
         self.last_snapshot = None;
+        self.last_snapshot_id = None;
 
         let ds_params = dom_snapshot::CaptureSnapshotParams {
             computed_styles: Vec::new(),
@@ -886,6 +983,7 @@ impl LiveBrowser {
         builder.extend_nodes(raw_nodes);
         let snap = builder.build();
         self.last_snapshot = Some(snap);
+        self.last_snapshot_id = Some(uuid::Uuid::new_v4().to_string());
         self.last_snapshot
             .as_ref()
             .ok_or_else(|| RuntimeError::JavaScript("snapshot unexpectedly missing".to_string()))
@@ -903,9 +1001,11 @@ impl LiveBrowser {
             .resolve_ref(ref_id.as_str())
             .await
             .map_err(|e| match e {
-                RuntimeError::UnknownRef(_) => ActionError::UnknownRef {
-                    ref_id: ref_id.clone(),
-                },
+                RuntimeError::UnknownRef(_) | RuntimeError::StaleSnapshotRef { .. } => {
+                    ActionError::UnknownRef {
+                        ref_id: ref_id.clone(),
+                    }
+                }
                 other => ActionError::Backend {
                     message: other.to_string(),
                 },
@@ -1237,6 +1337,23 @@ impl LiveBrowser {
         }
     }
 
+    /// Waits for active finite CSS animations and transitions to finish, up to `max_ms`
+    /// (capped at `10_000` ms). Returns `Ok(())` immediately when `max_ms == 0`.
+    pub async fn wait_for_animations(&self, max_ms: u64) -> Result<(), RuntimeError> {
+        if max_ms == 0 {
+            return Ok(());
+        }
+        let expr = animation_wait_js(max_ms);
+        let mut params = runtime::EvaluateParams::new(expr);
+        params.await_promise = Some(true);
+        params.return_by_value = Some(true);
+        let res = runtime::evaluate(&self.client, &params, Some(&self.session_id)).await?;
+        if let Some(exc) = res.exception_details {
+            return Err(RuntimeError::JavaScript(exc.text));
+        }
+        Ok(())
+    }
+
     /// Evaluates a JS expression and returns its string value.
     pub async fn eval_string(&self, expression: &str) -> Result<String, RuntimeError> {
         let mut params = runtime::EvaluateParams::new(expression);
@@ -1323,14 +1440,15 @@ impl LiveBrowser {
     }
 
     async fn resolve_ref(&self, ref_id: &str) -> Result<String, RuntimeError> {
+        let inner_ref = validate_ref_snapshot(ref_id, self.last_snapshot_id.as_deref())?;
         let snap = self
             .last_snapshot
             .as_ref()
-            .ok_or_else(|| RuntimeError::UnknownRef(ref_id.to_string()))?;
-        let key = ElementRef::new(ref_id);
+            .ok_or_else(|| RuntimeError::UnknownRef(inner_ref.to_string()))?;
+        let key = ElementRef::new(inner_ref);
         let node = snap
             .get_node(&key)
-            .ok_or_else(|| RuntimeError::UnknownRef(ref_id.to_string()))?;
+            .ok_or_else(|| RuntimeError::UnknownRef(inner_ref.to_string()))?;
         let resolved = dom::resolve_node(
             &self.client,
             &dom::ResolveNodeParams {
@@ -1590,6 +1708,121 @@ mod tests {
         assert!(
             msg.contains("vector_snapshot"),
             "message should instruct caller to run vector_snapshot: {msg}"
+        );
+    }
+
+    #[test]
+    fn parse_scoped_ref_handles_plain_and_scoped_refs() {
+        assert_eq!(parse_scoped_ref("@e5"), (None, "@e5"));
+        assert_eq!(parse_scoped_ref("e5"), (None, "e5"));
+        assert_eq!(parse_scoped_ref("snap-123:@e5"), (Some("snap-123"), "@e5"));
+        assert_eq!(
+            parse_scoped_ref("550e8400-e29b-41d4-a716-446655440000:e9"),
+            (Some("550e8400-e29b-41d4-a716-446655440000"), "e9")
+        );
+        // Empty snapshot ID or empty ref falls back to plain ref.
+        assert_eq!(parse_scoped_ref(":@e5"), (None, ":@e5"));
+        assert_eq!(parse_scoped_ref("snap-123:"), (None, "snap-123:"));
+    }
+
+    #[test]
+    fn validate_ref_snapshot_detects_mismatch_and_missing_snapshot() {
+        let err = validate_ref_snapshot("old-snap:@e5", Some("new-snap"));
+        assert!(err.is_err(), "mismatched snapshot id should error");
+        if let Err(RuntimeError::StaleSnapshotRef {
+            ref_id,
+            supplied,
+            expected,
+        }) = err
+        {
+            assert_eq!(ref_id, "@e5");
+            assert_eq!(supplied, "old-snap");
+            assert_eq!(expected, "new-snap");
+            let msg = RuntimeError::StaleSnapshotRef {
+                ref_id,
+                supplied,
+                expected,
+            }
+            .to_string();
+            assert!(msg.contains("old-snap"), "msg: {msg}");
+            assert!(msg.contains("new-snap"), "msg: {msg}");
+            assert!(msg.contains("vector_snapshot"), "msg: {msg}");
+        } else {
+            panic!("expected StaleSnapshotRef");
+        }
+
+        let err_none = validate_ref_snapshot("old-snap:@e5", None);
+        assert!(
+            matches!(
+                err_none,
+                Err(RuntimeError::StaleSnapshotRef { ref expected, .. }) if expected == "<none>"
+            ),
+            "expected StaleSnapshotRef with <none> when no snapshot is active"
+        );
+    }
+
+    #[test]
+    fn validate_ref_snapshot_allows_matching_and_plain_refs() {
+        assert_eq!(
+            validate_ref_snapshot("snap-1:@e5", Some("snap-1")).ok(),
+            Some("@e5")
+        );
+        assert_eq!(
+            validate_ref_snapshot("@e5", Some("snap-1")).ok(),
+            Some("@e5")
+        );
+        assert_eq!(validate_ref_snapshot("@e5", None).ok(), Some("@e5"));
+    }
+
+    #[test]
+    fn animation_wait_js_uses_get_animations_and_filters_infinite() {
+        let js = animation_wait_js(350);
+        assert!(
+            js.contains("document.getAnimations({ subtree: true })"),
+            "missing getAnimations({{ subtree: true }}): {js}"
+        );
+        assert!(
+            js.contains("playState !== 'running'"),
+            "missing running-state filter: {js}"
+        );
+        assert!(
+            js.contains("timing.iterations !== Infinity"),
+            "missing infinite iterations filter: {js}"
+        );
+        assert!(
+            js.contains("Number.isFinite(timing.endTime)"),
+            "missing finite endTime check: {js}"
+        );
+        assert!(
+            js.contains("Promise.allSettled"),
+            "should settle all animations without rejecting: {js}"
+        );
+        assert!(
+            js.contains("Promise.race"),
+            "should race animations against timeout: {js}"
+        );
+        assert!(
+            js.contains("setTimeout(resolve, 350)"),
+            "missing expected timeout fallback: {js}"
+        );
+    }
+
+    #[test]
+    fn animation_wait_js_caps_timeout_at_max_ms() {
+        let capped = animation_wait_js(60_000);
+        assert!(
+            capped.contains("setTimeout(resolve, 10000)"),
+            "expected timeout capped at 10000ms: {capped}"
+        );
+        assert!(
+            !capped.contains("60000"),
+            "uncapped timeout should not appear: {capped}"
+        );
+
+        let zero = animation_wait_js(0);
+        assert!(
+            zero.contains("setTimeout(resolve, 0)"),
+            "expected 0ms timeout preserved: {zero}"
         );
     }
 }
