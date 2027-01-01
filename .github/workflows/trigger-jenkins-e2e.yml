@@ -128,7 +128,17 @@ jobs:
             echo "| Mode / Ref | \`${MODE}\` / \`${REF}\` |"
             echo "| Result | **${RESULT}** |"
             echo "| Duration | ${DURATION_S}s |"
+            echo ""
           } >> "${GITHUB_STEP_SUMMARY}"
+
+          REPORT_MD="$(curl -fsS -u "${JENKINS_USER}:${JENKINS_TOKEN}" "${BUILD_URL}artifact/results/report.md" || true)"
+          if [ -n "${REPORT_MD}" ]; then
+            {
+              printf '%s\n' "${REPORT_MD}"
+            } >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "::warning::Could not fetch results/report.md artifact from Jenkins build #${BUILD_NUM}."
+          fi
 
           echo "Jenkins build #${BUILD_NUM} finished with result: ${RESULT} (${DURATION_S}s)"
           if [ "${RESULT}" != "SUCCESS" ]; then
