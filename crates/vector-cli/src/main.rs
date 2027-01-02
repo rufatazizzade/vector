@@ -4,6 +4,8 @@ mod audit;
 mod heal;
 mod mcp;
 mod run;
+mod self_update;
+mod update_check;
 
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
@@ -203,6 +205,12 @@ enum Commands {
         #[arg(long)]
         headful: bool,
     },
+    /// Check for updates or replace the current `vector` binary from GitHub Releases.
+    SelfUpdate {
+        /// Only check if a newer release is available without modifying the binary.
+        #[arg(long)]
+        check: bool,
+    },
     /// Serve the calm paper-light Vector local Web UI.
     Ui {
         /// Bind address for the UI server.
@@ -239,6 +247,16 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let is_mcp = matches!(cli.command, Commands::Mcp);
+    let is_self_update = matches!(cli.command, Commands::SelfUpdate { .. });
+    let is_json_format = matches!(
+        &cli.command,
+        Commands::Audit { format, .. } | Commands::Diagnose { format, .. }
+            if format.eq_ignore_ascii_case("json")
+    );
+    if !is_self_update {
+        update_check::maybe_notify_update(env!("CARGO_PKG_VERSION"), is_mcp, is_json_format).await;
+    }
     let client = DaemonClient::new(&cli.socket);
 
     match cli.command {
@@ -417,6 +435,9 @@ async fn main() -> Result<()> {
                 headful,
             })
             .await?;
+        }
+        Commands::SelfUpdate { check } => {
+            self_update::run_self_update(check).await?;
         }
         Commands::Ui {
             addr,

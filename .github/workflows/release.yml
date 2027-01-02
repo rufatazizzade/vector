@@ -62,3 +62,134 @@ jobs:
         with:
           files: ${{ matrix.archive }}
           prerelease: ${{ contains(github.ref_name, '-') }}
+
+  bump-homebrew:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check HOMEBREW_TAP_TOKEN availability
+        id: check-token
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not configured; skipping homebrew-tap formula bump."
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "configured=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout homebrew-tap
+        if: steps.check-token.outputs.configured == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: rufatazizzade/homebrew-tap
+          ref: main
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Download release archives and update formula
+        if: steps.check-token.outputs.configured == 'true'
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+          MACOS_ARCHIVE="vector-macos-arm64.tar.gz"
+          LINUX_ARCHIVE="vector-linux-x64.tar.gz"
+
+          curl -fsSL -o "${MACOS_ARCHIVE}" "${BASE_URL}/${MACOS_ARCHIVE}"
+          curl -fsSL -o "${LINUX_ARCHIVE}" "${BASE_URL}/${LINUX_ARCHIVE}"
+
+          MACOS_SHA="$(sha256sum "${MACOS_ARCHIVE}" | awk '{ print $1 }')"
+          LINUX_SHA="$(sha256sum "${LINUX_ARCHIVE}" | awk '{ print $1 }')"
+
+          export VERSION BASE_URL MACOS_ARCHIVE LINUX_ARCHIVE MACOS_SHA LINUX_SHA
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+
+          path = pathlib.Path("homebrew-tap/Formula/vector.rb")
+          content = path.read_text(encoding="utf-8")
+
+          version = os.environ["VERSION"]
+          base_url = os.environ["BASE_URL"]
+          macos_url = f"{base_url}/{os.environ['MACOS_ARCHIVE']}"
+          linux_url = f"{base_url}/{os.environ['LINUX_ARCHIVE']}"
+          macos_sha = os.environ["MACOS_SHA"]
+          linux_sha = os.environ["LINUX_SHA"]
+
+          updated, n_ver = re.subn(
+              r'(^\s*version\s+)"[^"]+"',
+              rf'\g<1>"{version}"',
+              content,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          updated, n_mac_url = re.subn(
+              r'(^\s*url\s+)"[^"]*/vector-macos-arm64\.tar\.gz"',
+              rf'\g<1>"{macos_url}"',
+              updated,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          updated, n_mac_sha = re.subn(
+              rf'({re.escape(macos_url)}"\n\s*sha256\s+)"[^"]+"',
+              rf'\g<1>"{macos_sha}"',
+              updated,
+              count=1,
+          )
+          updated, n_lin_url = re.subn(
+              r'(^\s*url\s+)"[^"]*/vector-linux-x64\.tar\.gz"',
+              rf'\g<1>"{linux_url}"',
+              updated,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          updated, n_lin_sha = re.subn(
+              rf'({re.escape(linux_url)}"\n\s*sha256\s+)"[^"]+"',
+              rf'\g<1>"{linux_sha}"',
+              updated,
+              count=1,
+          )
+
+          counts = {
+              "version": n_ver,
+              "macos_url": n_mac_url,
+              "macos_sha256": n_mac_sha,
+              "linux_url": n_lin_url,
+              "linux_sha256": n_lin_sha,
+          }
+          missing = [k for k, v in counts.items() if v != 1]
+          if missing:
+              print(f"::error::Failed to update Formula/vector.rb fields: {missing}", file=sys.stderr)
+              sys.exit(1)
+
+          path.write_text(updated, encoding="utf-8")
+          print(f"Updated Formula/vector.rb to v{version} (macOS sha256={macos_sha}, Linux sha256={linux_sha})")
+          PY
+
+      - name: Commit and push updated formula
+        if: steps.check-token.outputs.configured == 'true'
+        working-directory: homebrew-tap
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet Formula/vector.rb; then
+            echo "::notice::Formula/vector.rb is already up to date for ${TAG}."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/vector.rb
+          git commit -m "chore: bump vector to ${TAG}"
+          git push origin main
