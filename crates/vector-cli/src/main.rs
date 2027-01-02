@@ -4,6 +4,7 @@ mod audit;
 mod heal;
 mod mcp;
 mod run;
+mod self_update;
 
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
@@ -202,6 +203,12 @@ enum Commands {
         /// Run Chrome visibly instead of headless.
         #[arg(long)]
         headful: bool,
+    },
+    /// Check for updates or replace the current `vector` binary from GitHub Releases.
+    SelfUpdate {
+        /// Only check if a newer release is available without modifying the binary.
+        #[arg(long)]
+        check: bool,
     },
     /// Serve the calm paper-light Vector local Web UI.
     Ui {
@@ -417,6 +424,9 @@ async fn main() -> Result<()> {
                 headful,
             })
             .await?;
+        }
+        Commands::SelfUpdate { check } => {
+            self_update::run_self_update(check).await?;
         }
         Commands::Ui {
             addr,
