@@ -112,6 +112,15 @@ claude plugin marketplace add rufatazizzade/vector
 claude plugin install vector@vector-marketplace
 ```
 
+## Privacy & Update Checks
+
+When running interactively in a terminal, `vector` checks at most once every 24 hours for a newer stable release via `vector-updates.rufatazizzade.workers.dev/latest` (with automatic fallback to GitHub Releases). The check sends only:
+
+- CLI version, OS, CPU architecture, install channel (`homebrew` or `binary`), and a random anonymous install UUID stored in `$XDG_CACHE_HOME/vector/update-check.json`.
+- **Never sent:** URLs, DOM snapshots, selectors, traces, commands, credentials, or PII.
+- Automatically skipped for `vector mcp`, `--format json`, and non-TTY pipes.
+- Opt out anytime: set `DO_NOT_TRACK=1` or `VECTOR_NO_TELEMETRY=1` (direct GitHub check without anonymous ping), or `VECTOR_NO_UPDATE_CHECK=1` (disable update checks completely).
+
 ## Verification
 
 ```bash

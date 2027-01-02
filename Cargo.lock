@@ -1719,6 +1719,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "vector-action",
  "vector-agent",
  "vector-browser",
