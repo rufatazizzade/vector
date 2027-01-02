@@ -1,7 +1,7 @@
 {
   "name": "vector",
   "displayName": "Vector",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "AI-native Rust CDP browser runtime for agentic browsing, zero-LLM Playwright compilation, self-healing locators, and autonomous QA audits.",
   "author": {
     "name": "Rufat Azizzade",

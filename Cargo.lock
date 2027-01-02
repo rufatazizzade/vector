@@ -1654,7 +1654,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vector-action"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "async-trait",
  "serde",
@@ -1667,7 +1667,7 @@ dependencies = [
 
 [[package]]
 name = "vector-agent"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "async-trait",
  "reqwest",
@@ -1681,7 +1681,7 @@ dependencies = [
 
 [[package]]
 name = "vector-browser"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1694,7 +1694,7 @@ dependencies = [
 
 [[package]]
 name = "vector-cdp"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "futures-util",
  "serde",
@@ -1707,7 +1707,7 @@ dependencies = [
 
 [[package]]
 name = "vector-cli"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1719,6 +1719,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "vector-action",
  "vector-agent",
  "vector-browser",
@@ -1730,7 +1731,7 @@ dependencies = [
 
 [[package]]
 name = "vector-compile"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1741,7 +1742,7 @@ dependencies = [
 
 [[package]]
 name = "vector-daemon"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -1762,7 +1763,7 @@ dependencies = [
 
 [[package]]
 name = "vector-dom"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1771,7 +1772,7 @@ dependencies = [
 
 [[package]]
 name = "vector-fixtures"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "axum",
  "serde",
@@ -1783,7 +1784,7 @@ dependencies = [
 
 [[package]]
 name = "vector-trace"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "chrono",
  "serde",

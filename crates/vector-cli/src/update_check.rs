@@ -6,8 +6,11 @@ use serde::{Deserialize, Serialize};
 
 pub const UPDATE_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 pub const NO_UPDATE_CHECK_ENV: &str = "VECTOR_NO_UPDATE_CHECK";
+pub const NO_TELEMETRY_ENV: &str = "VECTOR_NO_TELEMETRY";
+pub const DO_NOT_TRACK_ENV: &str = "DO_NOT_TRACK";
 
-const LATEST_RELEASE_URL: &str =
+const WORKER_LATEST_RELEASE_URL: &str = "https://vector-updates.rufatazizzade.workers.dev/latest";
+const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/rufatazizzade/vector/releases/latest";
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(1500);
 const CACHE_SUBDIR: &str = "vector";
@@ -18,6 +21,8 @@ struct UpdateCheckCache {
     last_checked_unix: u64,
     #[serde(default)]
     latest_version: Option<String>,
+    #[serde(default)]
+    install_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,15 +202,34 @@ fn now_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-async fn fetch_latest_stable_version(current_version: &str) -> Option<String> {
-    let client = reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .user_agent(format!("vector/{}", strip_v_prefix(current_version)))
-        .build()
-        .ok()?;
+fn is_telemetry_disabled(no_telemetry: Option<&str>, do_not_track: Option<&str>) -> bool {
+    is_env_disabled(no_telemetry) || is_env_disabled(do_not_track)
+}
 
+fn install_channel(is_homebrew: bool) -> &'static str {
+    if is_homebrew {
+        "homebrew"
+    } else {
+        "binary"
+    }
+}
+
+fn build_worker_url(
+    current_version: &str,
+    os: &str,
+    arch: &str,
+    channel: &str,
+    install_id: &str,
+) -> String {
+    format!(
+        "{WORKER_LATEST_RELEASE_URL}?v={}&os={os}&arch={arch}&channel={channel}&id={install_id}",
+        strip_v_prefix(current_version),
+    )
+}
+
+async fn fetch_release_from_url(client: &reqwest::Client, url: &str) -> Option<String> {
     let response = client
-        .get(LATEST_RELEASE_URL)
+        .get(url)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .send()
         .await
@@ -225,6 +249,33 @@ async fn fetch_latest_stable_version(current_version: &str) -> Option<String> {
     Some(normalized.to_string())
 }
 
+async fn fetch_latest_stable_version(
+    current_version: &str,
+    install_id: Option<&str>,
+    is_homebrew: bool,
+) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .user_agent(format!("vector/{}", strip_v_prefix(current_version)))
+        .build()
+        .ok()?;
+
+    if let Some(id) = install_id {
+        let worker_url = build_worker_url(
+            current_version,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            install_channel(is_homebrew),
+            id,
+        );
+        if let Some(ver) = fetch_release_from_url(&client, &worker_url).await {
+            return Some(ver);
+        }
+    }
+
+    fetch_release_from_url(&client, GITHUB_LATEST_RELEASE_URL).await
+}
+
 /// Checks at most once every 24 hours for a newer stable release and prints one
 /// quiet notice line to stderr when available. Never returns an error or panics.
 pub async fn maybe_notify_update(current_version: &str, is_mcp: bool, is_json_format: bool) {
@@ -235,16 +286,28 @@ pub async fn maybe_notify_update(current_version: &str, is_mcp: bool, is_json_fo
         return;
     }
 
+    let telemetry_disabled = is_telemetry_disabled(
+        std::env::var(NO_TELEMETRY_ENV).ok().as_deref(),
+        std::env::var(DO_NOT_TRACK_ENV).ok().as_deref(),
+    );
+    let is_homebrew = detect_homebrew_install();
     let now = now_unix_secs();
     let cache_path = cache_file_path();
     let existing = cache_path.as_deref().and_then(read_cache);
+    let install_id = existing
+        .as_ref()
+        .and_then(|c| c.install_id.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let ping_id = (!telemetry_disabled).then_some(install_id.as_str());
 
     let latest_version = if let Some(ref cached) = existing {
         if cache_is_stale(cached.last_checked_unix, now) {
-            let fetched = fetch_latest_stable_version(current_version).await;
+            let fetched = fetch_latest_stable_version(current_version, ping_id, is_homebrew).await;
             let updated = UpdateCheckCache {
                 last_checked_unix: now,
                 latest_version: fetched.clone().or_else(|| cached.latest_version.clone()),
+                install_id: Some(install_id),
             };
             if let Some(ref path) = cache_path {
                 write_cache(path, &updated);
@@ -254,11 +317,12 @@ pub async fn maybe_notify_update(current_version: &str, is_mcp: bool, is_json_fo
             cached.latest_version.clone()
         }
     } else {
-        let fetched = fetch_latest_stable_version(current_version).await;
+        let fetched = fetch_latest_stable_version(current_version, ping_id, is_homebrew).await;
         if let Some(ref path) = cache_path {
             let updated = UpdateCheckCache {
                 last_checked_unix: now,
                 latest_version: fetched.clone(),
+                install_id: Some(install_id),
             };
             write_cache(path, &updated);
         }
@@ -269,7 +333,7 @@ pub async fn maybe_notify_update(current_version: &str, is_mcp: bool, is_json_fo
         if is_newer_version(current_version, &latest) {
             eprintln!(
                 "{}",
-                format_update_notice(current_version, &latest, detect_homebrew_install())
+                format_update_notice(current_version, &latest, is_homebrew)
             );
         }
     }
@@ -389,5 +453,37 @@ mod tests {
         assert!(!is_env_disabled(Some("false")));
         assert!(!is_env_disabled(Some("")));
         assert!(!is_env_disabled(None));
+    }
+
+    #[test]
+    fn is_telemetry_disabled_honors_both_env_vars() {
+        assert!(!is_telemetry_disabled(None, None));
+        assert!(is_telemetry_disabled(Some("1"), None));
+        assert!(is_telemetry_disabled(None, Some("1")));
+        assert!(is_telemetry_disabled(Some("true"), Some("0")));
+        assert!(!is_telemetry_disabled(Some("0"), Some("false")));
+    }
+
+    #[test]
+    fn build_worker_url_formats_anonymous_query_params() {
+        let url = build_worker_url("v0.7.1", "macos", "aarch64", "homebrew", "abc-123");
+        assert_eq!(
+            url,
+            "https://vector-updates.rufatazizzade.workers.dev/latest?v=0.7.1&os=macos&arch=aarch64&channel=homebrew&id=abc-123"
+        );
+    }
+
+    #[test]
+    fn cache_deserializes_legacy_json_without_install_id() {
+        let legacy = r#"{"last_checked_unix":1700000000,"latest_version":"0.7.1"}"#;
+        let parsed = serde_json::from_str::<UpdateCheckCache>(legacy);
+        assert_eq!(
+            parsed.ok(),
+            Some(UpdateCheckCache {
+                last_checked_unix: 1_700_000_000,
+                latest_version: Some("0.7.1".to_string()),
+                install_id: None,
+            })
+        );
     }
 }
