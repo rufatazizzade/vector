@@ -1713,6 +1713,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "clap",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
