@@ -132,6 +132,7 @@ pub fn is_newer_version(current: &str, latest_tag: &str) -> bool {
 }
 
 /// Returns `true` when an update check is allowed to run for the current invocation.
+#[allow(clippy::fn_params_excessive_bools)]
 pub fn should_run_update_check(
     env_disabled: bool,
     is_tty: bool,
@@ -166,7 +167,7 @@ fn is_env_disabled(value: Option<&str>) -> bool {
 }
 
 fn detect_homebrew_install() -> bool {
-    std::env::current_exe().ok().is_some_and(|path| {
+    std::env::current_exe().is_ok_and(|path| {
         let s = path.to_string_lossy();
         s.contains("/Cellar/") || s.contains("/opt/homebrew/") || s.contains("/linuxbrew/")
     })

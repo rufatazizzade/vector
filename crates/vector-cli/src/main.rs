@@ -5,6 +5,7 @@ mod heal;
 mod mcp;
 mod run;
 mod self_update;
+mod update_check;
 
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
@@ -246,6 +247,16 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let is_mcp = matches!(cli.command, Commands::Mcp);
+    let is_self_update = matches!(cli.command, Commands::SelfUpdate { .. });
+    let is_json_format = matches!(
+        &cli.command,
+        Commands::Audit { format, .. } | Commands::Diagnose { format, .. }
+            if format.eq_ignore_ascii_case("json")
+    );
+    if !is_self_update {
+        update_check::maybe_notify_update(env!("CARGO_PKG_VERSION"), is_mcp, is_json_format).await;
+    }
     let client = DaemonClient::new(&cli.socket);
 
     match cli.command {
